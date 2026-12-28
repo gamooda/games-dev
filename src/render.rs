@@ -1112,14 +1112,14 @@ fn hash(value: f32) -> f32 {
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let particle = f32(vertex_index / 6u);
     let corner_index = vertex_index % 6u;
-    let corners = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(1.0, -1.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(-1.0, 1.0)
-    );
+    var corner = vec2<f32>(-1.0, -1.0);
+    if (corner_index == 1u) {
+        corner = vec2<f32>(1.0, -1.0);
+    } else if (corner_index == 2u || corner_index == 4u) {
+        corner = vec2<f32>(1.0, 1.0);
+    } else if (corner_index == 5u) {
+        corner = vec2<f32>(-1.0, 1.0);
+    }
     let seed_a = hash(particle + 1.0);
     let seed_b = hash(particle + 71.0);
     let seed_c = hash(particle + 149.0);
@@ -1133,8 +1133,8 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let right = normalize(cross(u.forward.xyz, vec3<f32>(0.0, 1.0, 0.0)));
     let up = normalize(cross(right, u.forward.xyz));
     let size = 0.018 + seed_c * 0.027;
-    world += right * corners[corner_index].x * size;
-    world += up * corners[corner_index].y * size;
+    world += right * corner.x * size;
+    world += up * corner.y * size;
     var output: VertexOutput;
     output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
     output.alpha = 0.3 + seed_a * 0.5;
@@ -1145,3 +1145,22 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(0.91, 0.96, 1.0, input.alpha);
 }
 "#;
+
+
+#[cfg(test)]
+mod shader_validation_tests {
+    use super::*;
+
+    #[test]
+    fn every_wgsl_shader_passes_naga_validation() {
+        for source in [SNOW_COMPUTE, TERRAIN_SHADER, OBJECT_SHADER, SNOW_PARTICLE_SHADER] {
+            let module = naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator.validate(&module).unwrap();
+        }
+    }
+}

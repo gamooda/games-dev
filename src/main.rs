@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 mod audio;
 mod engine;
 mod render;
@@ -137,7 +139,7 @@ impl ApplicationHandler for App {
             return;
         }
         let attributes = Window::default_attributes()
-            .with_title("ЗИМНИЙ ПЕРЕХОД")
+            .with_title("Frostfall")
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
             .with_min_inner_size(winit::dpi::LogicalSize::new(960.0, 540.0));
         let window = match event_loop.create_window(attributes) {
