@@ -21,7 +21,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Проверка WGSL
-        run: cargo test --release --target x86_64-pc-windows-msvc
+        run: cargo test --target x86_64-pc-windows-msvc
 
       - name: Сборка игры
         run: cargo build --release --target x86_64-pc-windows-msvc
