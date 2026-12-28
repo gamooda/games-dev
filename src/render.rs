@@ -132,7 +132,7 @@ impl Renderer {
                 &wgpu::DeviceDescriptor {
                     label: Some("Frostfall Graphics Device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults(),
+                    required_limits: adapter.limits(),
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
                 },
                 None,
@@ -476,7 +476,7 @@ impl Renderer {
             window.as_ref(),
             Some(window.scale_factor() as f32),
             None,
-            Some(4096),
+            Some(device.limits().max_texture_dimension_2d as usize),
         );
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
 
@@ -1325,7 +1325,7 @@ mod shader_validation_tests {
                     &wgpu::DeviceDescriptor {
                         label: Some("Frostfall GPU Validation Test"),
                         required_features: wgpu::Features::empty(),
-                        required_limits: wgpu::Limits::downlevel_defaults(),
+                        required_limits: adapter.limits(),
                         memory_hints: wgpu::MemoryHints::MemoryUsage,
                     },
                     None,
