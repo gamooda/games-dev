@@ -1210,6 +1210,7 @@ struct Uniforms {
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) alpha: f32,
+    @location(1) local_position: vec2<f32>,
 }
 fn hash(value: f32) -> f32 {
     return fract(sin(value * 127.1 + 311.7) * 43758.5453);
@@ -1231,24 +1232,33 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let seed_c = hash(particle + 149.0);
     let time = u.params.z;
     let fall = fract(time * (0.045 + seed_c * 0.06) + seed_b);
+    let depth_scale = 0.62 + seed_a * 0.72;
     var world = vec3<f32>(
-        u.camera.x + (seed_a - 0.5) * 26.0 + sin(time * 0.35 + seed_b * 9.0) * 0.35,
-        u.camera.y + 11.0 - fall * 19.0,
-        u.camera.z + (seed_b - 0.5) * 26.0
+        u.camera.x + (seed_a - 0.5) * 27.0 + sin(time * 0.35 + seed_b * 9.0) * 0.42,
+        u.camera.y + 12.0 - fall * 21.0,
+        u.camera.z + (seed_b - 0.5) * 27.0
     );
     let right = normalize(cross(u.forward.xyz, vec3<f32>(0.0, 1.0, 0.0)));
     let up = normalize(cross(right, u.forward.xyz));
-    let size = 0.018 + seed_c * 0.027;
+    let size = (0.010 + seed_c * 0.045) * depth_scale;
     world += right * corner.x * size;
     world += up * corner.y * size;
     var output: VertexOutput;
     output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
-    output.alpha = 0.3 + seed_a * 0.5;
+    output.alpha = (0.24 + seed_a * 0.48) * (0.68 + depth_scale * 0.28);
+    output.local_position = corner;
     return output;
 }
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.91, 0.96, 1.0, input.alpha);
+    let radius = length(input.local_position);
+    let soft_disc = 1.0 - smoothstep(0.48, 1.0, radius);
+    let arms = max(
+        1.0 - smoothstep(0.035, 0.19, abs(input.local_position.x)),
+        1.0 - smoothstep(0.035, 0.19, abs(input.local_position.y))
+    ) * (1.0 - smoothstep(0.55, 1.0, radius));
+    let flake = max(soft_disc * 0.78, arms * 0.42);
+    return vec4<f32>(0.9, 0.96, 1.0, input.alpha * flake);
 }
 "#;
 
