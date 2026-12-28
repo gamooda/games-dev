@@ -1045,7 +1045,6 @@ struct Uniforms {
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> heights: array<f32>;
-
 struct VertexInput {
     @location(0) position: vec2<f32>,
 }
@@ -1053,11 +1052,38 @@ struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) world_position: vec3<f32>,
     @location(1) normal: vec3<f32>,
+    @location(2) terrain_height: f32,
+    @location(3) edge_slope: f32,
 }
 fn sample_height(x: i32, y: i32) -> f32 {
-    let sx = clamp(x, 0, 127);
-    let sy = clamp(y, 0, 127);
-    return heights[u32(sy * 128 + sx)];
+    return heights[u32(clamp(y, 0, 127) * 128 + clamp(x, 0, 127))];
+}
+fn hash21(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+fn value_noise(p: vec2<f32>) -> f32 {
+    let cell = floor(p);
+    let local = fract(p);
+    let blend = local * local * (vec2<f32>(3.0) - 2.0 * local);
+    let a = hash21(cell);
+    let b = hash21(cell + vec2<f32>(1.0, 0.0));
+    let c = hash21(cell + vec2<f32>(0.0, 1.0));
+    let d = hash21(cell + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, blend.x), mix(c, d, blend.x), blend.y);
+}
+fn snow_grain(p: vec2<f32>) -> f32 {
+    let broad = value_noise(p * 1.7);
+    let medium = value_noise(p * 7.5) * 0.48;
+    let fine = value_noise(p * 28.0) * 0.22;
+    let crystal = value_noise(p * 76.0) * 0.10;
+    let wind = sin(dot(p, vec2<f32>(0.82, 0.57)) * 13.0 + value_noise(p * 3.2) * 4.0) * 0.08;
+    return broad * 0.38 + medium + fine + crystal + wind;
+}
+fn detail_normal(p: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
+    let e = 0.035;
+    let dx = snow_grain(p + vec2<f32>(e, 0.0)) - snow_grain(p - vec2<f32>(e, 0.0));
+    let dz = snow_grain(p + vec2<f32>(0.0, e)) - snow_grain(p - vec2<f32>(0.0, e));
+    return normalize(base + vec3<f32>(-dx * 3.8, 0.0, -dz * 3.8));
 }
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
@@ -1075,22 +1101,36 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
     output.world_position = world;
     output.normal = normal;
+    output.terrain_height = h;
+    output.edge_slope = max(abs(left - right), abs(down - up));
     return output;
 }
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let p = input.world_position.xz;
+    let normal = detail_normal(p, normalize(input.normal));
     let sun = normalize(vec3<f32>(-0.38, 0.84, -0.28));
-    let diffuse = max(dot(normalize(input.normal), sun), 0.0);
-    let view_distance = distance(input.world_position, u.camera.xyz);
     let view_direction = normalize(u.camera.xyz - input.world_position);
-    let snow_color = vec3<f32>(0.79, 0.86, 0.91);
-    let specular = pow(max(dot(reflect(-sun, normalize(input.normal)), view_direction), 0.0), 42.0) * 0.22;
-    var lit = snow_color * (0.54 + diffuse * 0.47) + vec3<f32>(specular);
+    let diffuse = max(dot(normal, sun), 0.0);
+    let view_distance = distance(input.world_position, u.camera.xyz);
+    let grain = snow_grain(p);
+    let cavity = smoothstep(0.015, 0.42, -input.terrain_height);
+    let raised_edge = smoothstep(0.018, 0.13, input.edge_slope) * (1.0 - cavity);
+    let ao = clamp(1.0 - cavity * 0.42 - raised_edge * 0.22, 0.48, 1.0);
+    let snow_color = vec3<f32>(0.78, 0.85, 0.91) * (0.91 + grain * 0.16);
+    let reflected = reflect(-sun, normal);
+    let rough_specular = pow(max(dot(reflected, view_direction), 0.0), 34.0) * 0.19;
+    let sharp_specular = pow(max(dot(reflected, view_direction), 0.0), 92.0) * 0.13;
+    let crystal_mask = smoothstep(0.986, 0.999, hash21(floor(p * 47.0)));
+    let crystal_glint = crystal_mask * pow(max(dot(reflected, view_direction), 0.0), 38.0);
+    var lit = snow_color * (0.43 + diffuse * 0.61) * ao;
+    lit += vec3<f32>(rough_specular + sharp_specular * 0.7 + crystal_glint * 1.9);
     if (u.params.y > 0.5) {
         let to_pixel = normalize(input.world_position - u.camera.xyz);
         let cone = dot(to_pixel, normalize(u.forward.xyz));
         let beam = smoothstep(0.94, 0.985, cone) * (1.0 - smoothstep(2.0, 24.0, view_distance));
-        lit += vec3<f32>(0.85, 0.9, 1.0) * beam * 1.2;
+        let flashlight_specular = pow(max(dot(reflect(-to_pixel, normal), view_direction), 0.0), 28.0);
+        lit += vec3<f32>(0.78, 0.86, 1.0) * beam * (0.85 + flashlight_specular * 0.8 + crystal_glint);
     }
     let fog = smoothstep(u.params.x * 0.32, u.params.x, view_distance);
     let fog_color = vec3<f32>(0.72, 0.82, 0.89);
