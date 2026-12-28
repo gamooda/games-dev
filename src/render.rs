@@ -759,6 +759,23 @@ struct UiState<'a> {
 }
 
 fn draw_ui(ctx: &egui::Context, state: &mut UiState<'_>) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.visuals.window_rounding = egui::Rounding::same(0.0);
+    style.visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(31, 35, 39);
+    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(82, 88, 94));
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(66, 71, 76);
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(130, 136, 141));
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(91, 103, 112);
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(190, 199, 205));
+    style.visuals.widgets.active.bg_fill = Color32::from_rgb(43, 49, 54);
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(205, 211, 216));
+    style.visuals.widgets.inactive.rounding = egui::Rounding::same(0.0);
+    style.visuals.widgets.hovered.rounding = egui::Rounding::same(0.0);
+    style.visuals.widgets.active.rounding = egui::Rounding::same(0.0);
+    style.visuals.override_text_color = Some(Color32::from_rgb(230, 234, 237));
+    ctx.set_style(style);
+
     let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("hud")));
     if !*state.paused {
         let center = ctx.screen_rect().center();
@@ -782,92 +799,115 @@ fn draw_ui(ctx: &egui::Context, state: &mut UiState<'_>) {
             .anchor(Align2::LEFT_TOP, egui::vec2(18.0, 16.0))
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(Color32::from_black_alpha(115))
+                    .fill(Color32::from_rgba_unmultiplied(23, 27, 31, 218))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(105, 113, 119)))
                     .inner_margin(egui::Margin::same(9.0))
-                    .rounding(egui::Rounding::same(3.0))
+                    .rounding(egui::Rounding::same(0.0))
                     .show(ui, |ui| {
-                        ui.label("ЗИМНИЙ ПЕРЕХОД");
-                        ui.label(if state.flashlight {
-                            "ФОНАРИК: ВКЛ"
-                        } else {
-                            "ФОНАРИК: ВЫКЛ"
-                        });
-                        ui.label(format!(
-                            "ПОЗИЦИЯ: {:.1} / {:.1}",
-                            state.position.x, state.position.z
-                        ));
+                        ui.label(egui::RichText::new("FROSTFALL").strong().color(Color32::from_rgb(240, 244, 247)));
+                        ui.label(if state.flashlight { "ФОНАРИК: ВКЛ" } else { "ФОНАРИК: ВЫКЛ" });
+                        ui.label(format!("ПОЗИЦИЯ: {:.1} / {:.1}", state.position.x, state.position.z));
                     });
             });
         return;
     }
 
-    painter.rect_filled(
-        ctx.screen_rect(),
-        0.0,
-        Color32::from_rgba_unmultiplied(5, 8, 13, 218),
-    );
+    painter.rect_filled(ctx.screen_rect(), 0.0, Color32::from_rgba_unmultiplied(5, 8, 12, 224));
     egui::Area::new(Id::new("pause_menu"))
         .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             egui::Frame::none()
-                .fill(Color32::from_rgb(24, 29, 36))
-                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(95, 110, 122)))
-                .inner_margin(egui::Margin::same(24.0))
-                .rounding(egui::Rounding::same(4.0))
+                .fill(Color32::from_rgba_unmultiplied(28, 32, 36, 246))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(105, 113, 119)))
+                .inner_margin(egui::Margin::same(20.0))
+                .rounding(egui::Rounding::same(0.0))
                 .show(ui, |ui| {
-                    ui.set_width(360.0);
+                    ui.set_width(390.0);
                     ui.vertical_centered(|ui| {
-                        ui.heading("ЗИМНИЙ ПЕРЕХОД");
-                        ui.add_space(5.0);
-                        ui.label("МЕНЮ ПАУЗЫ");
-                        ui.add_space(22.0);
+                        ui.label(egui::RichText::new("FROSTFALL").size(27.0).strong().color(Color32::from_rgb(239, 243, 246)));
+                        ui.add_space(3.0);
+                        ui.label(egui::RichText::new(if *state.settings_open { "НАСТРОЙКИ" } else { "МЕНЮ ПАУЗЫ" }).size(13.0).color(Color32::from_rgb(174, 183, 190)));
+                        ui.add_space(18.0);
                         if *state.settings_open {
-                            ui.heading("НАСТРОЙКИ");
-                            ui.add_space(14.0);
-                            ui.add(
-                                egui::Slider::new(&mut state.settings.sensitivity, 0.03..=0.35)
-                                    .text("Чувствительность мыши"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut state.settings.volume, 0.0..=1.0)
-                                    .text("Громкость звука"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut state.settings.snow_quality, 0.1..=1.0)
-                                    .text("Качество снега"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut state.settings.render_distance, 35.0..=150.0)
-                                    .text("Дальность прорисовки"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut state.settings.fov, 65.0..=110.0)
-                                    .text("Угол обзора"),
-                            );
-                            ui.add_space(14.0);
-                            if ui.add_sized([280.0, 38.0], egui::Button::new("НАЗАД")).clicked() {
+                            source_slider(ui, "ЧУВСТВИТЕЛЬНОСТЬ МЫШИ", &mut state.settings.sensitivity, 0.03..=0.35, 0.01, 2);
+                            source_slider(ui, "ГРОМКОСТЬ ЗВУКА", &mut state.settings.volume, 0.0..=1.0, 0.01, 2);
+                            source_slider(ui, "КАЧЕСТВО СНЕГА", &mut state.settings.snow_quality, 0.1..=1.0, 0.05, 2);
+                            source_slider(ui, "ДАЛЬНОСТЬ ПРОРИСОВКИ", &mut state.settings.render_distance, 35.0..=150.0, 1.0, 0);
+                            source_slider(ui, "ПОЛЕ ЗРЕНИЯ", &mut state.settings.fov, 65.0..=110.0, 1.0, 0);
+                            ui.add_space(12.0);
+                            if source_button(ui, "НАЗАД", [320.0, 38.0]).clicked() {
                                 *state.settings_open = false;
                             }
                         } else {
-                            if ui.add_sized([280.0, 42.0], egui::Button::new("ПРОДОЛЖИТЬ ИГРУ")).clicked() {
+                            if source_button(ui, "ПРОДОЛЖИТЬ ИГРУ", [320.0, 40.0]).clicked() {
                                 *state.paused = false;
                             }
-                            ui.add_space(8.0);
-                            if ui.add_sized([280.0, 42.0], egui::Button::new("НАСТРОЙКИ")).clicked() {
+                            if source_button(ui, "НАСТРОЙКИ", [320.0, 40.0]).clicked() {
                                 *state.settings_open = true;
                             }
-                            ui.add_space(8.0);
-                            if ui.add_sized([280.0, 42.0], egui::Button::new("ВЫЙТИ ИЗ ИГРЫ")).clicked() {
+                            if source_button(ui, "ВЫЙТИ ИЗ ИГРЫ", [320.0, 40.0]).clicked() {
                                 *state.exit_requested = true;
                             }
                         }
-                        ui.add_space(12.0);
-                        ui.label("WASD — движение   •   Мышь — обзор");
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("WASD — движение    Мышь — обзор").size(11.0).color(Color32::from_rgb(165, 174, 181)));
                     });
+                    let rect = ui.min_rect().expand(1.0);
+                    let edge = ui.painter();
+                    edge.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, Color32::from_rgb(154, 161, 166)));
+                    edge.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(1.0, Color32::from_rgb(154, 161, 166)));
+                    edge.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, Color32::from_rgb(9, 12, 15)));
+                    edge.line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, Color32::from_rgb(9, 12, 15)));
                 });
         });
 }
 
+fn source_button(ui: &mut egui::Ui, label: &str, size: [f32; 2]) -> egui::Response {
+    ui.add_sized(
+        size,
+        egui::Button::new(egui::RichText::new(label).size(14.0).strong())
+            .fill(Color32::from_rgb(66, 71, 76))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(132, 139, 145)))
+            .rounding(egui::Rounding::same(0.0)),
+    )
+}
+
+fn source_slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+    decimals: usize,
+) {
+    ui.vertical(|ui| {
+        ui.set_width(340.0);
+        ui.label(egui::RichText::new(label).size(12.0).strong().color(Color32::from_rgb(211, 218, 223)));
+        ui.horizontal(|ui| {
+            let response = ui.add_sized(
+                [260.0, 20.0],
+                egui::Slider::new(value, range.clone()).show_value(false),
+            );
+            let min = *range.start();
+            let max = *range.end();
+            for index in 0..11 {
+                let x = response.rect.left() + response.rect.width() * index as f32 / 10.0;
+                let y = response.rect.bottom() - 1.0;
+                ui.painter().line_segment(
+                    [egui::pos2(x, y), egui::pos2(x, y + if index % 5 == 0 { 5.0 } else { 3.0 })],
+                    Stroke::new(1.0, Color32::from_rgb(155, 163, 169)),
+                );
+            }
+            ui.add_sized(
+                [66.0, 22.0],
+                egui::DragValue::new(value)
+                    .speed(step)
+                    .range(min..=max)
+                    .fixed_decimals(decimals),
+            );
+        });
+    });
+}
 async fn ensure_shader_compiled(shader: &wgpu::ShaderModule, label: &str) -> Result<()> {
     let info = shader.get_compilation_info().await;
     let errors = info
