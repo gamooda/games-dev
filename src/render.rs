@@ -432,7 +432,7 @@ impl Renderer {
             None,
             Some(4096),
         );
-        let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
+        let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
 
         config.width = size.width.max(1);
         config.height = size.height.max(1);
@@ -924,6 +924,7 @@ fn build_instances() -> (Vec<Instance>, u32, u32) {
         add_cube([x, ground + 2.2, z], [0.18, 4.4, 0.18], [0.22, 0.23, 0.23, 1.0]);
         add_cube([x, ground + 4.35, z], [0.7, 0.22, 0.7], [0.93, 0.83, 0.62, 1.0]);
     }
+    drop(add_cube);
     let cube_count = cubes.len() as u32;
     let pine_count = pines.len() as u32;
     cubes.extend(pines);
