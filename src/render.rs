@@ -139,7 +139,7 @@ impl Renderer {
             )
             .await
             .context("Видеодрайвер не смог создать wgpu device")?;
-        device.on_uncaptured_error(Arc::new(|error| {
+        device.on_uncaptured_error(Box::new(|error| {
             let message = format!("{error}");
             diagnostics::log_error("Необработанная ошибка wgpu", &message);
             diagnostics::show_error("Frostfall — ошибка графики", &message);
