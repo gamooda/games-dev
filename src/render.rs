@@ -1113,17 +1113,22 @@ fn value_noise(p: vec2<f32>) -> f32 {
 }
 fn snow_grain(p: vec2<f32>) -> f32 {
     let broad = value_noise(p * 1.7);
-    let medium = value_noise(p * 7.5) * 0.48;
-    let fine = value_noise(p * 28.0) * 0.22;
-    let crystal = value_noise(p * 76.0) * 0.10;
-    let wind = sin(dot(p, vec2<f32>(0.82, 0.57)) * 13.0 + value_noise(p * 3.2) * 4.0) * 0.08;
-    return broad * 0.38 + medium + fine + crystal + wind;
+    let medium = value_noise(p * 9.0) * 0.42;
+    let fine = value_noise(p * 34.0) * 0.16;
+    let wind = sin(dot(p, vec2<f32>(0.82, 0.57)) * 13.0 + sin(dot(p, vec2<f32>(-0.57, 0.82)) * 4.0)) * 0.07;
+    return broad * 0.38 + medium + fine + wind;
 }
 fn detail_normal(p: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
-    let e = 0.035;
-    let dx = snow_grain(p + vec2<f32>(e, 0.0)) - snow_grain(p - vec2<f32>(e, 0.0));
-    let dz = snow_grain(p + vec2<f32>(0.0, e)) - snow_grain(p - vec2<f32>(0.0, e));
-    return normalize(base + vec3<f32>(-dx * 3.8, 0.0, -dz * 3.8));
+    let wave_a = cos(p.x * 31.0 + sin(p.y * 8.0)) * 0.48;
+    let wave_b = cos(p.y * 37.0 + sin(p.x * 11.0)) * 0.36;
+    let wind = cos(dot(p, vec2<f32>(0.82, 0.57)) * 14.0) * 0.22;
+    let dx = -sin(p.x * 31.0 + sin(p.y * 8.0)) * 31.0 * 0.48
+        - sin(p.x * 11.0) * cos(p.y * 37.0 + sin(p.x * 11.0)) * 11.0 * 0.36
+        - sin(dot(p, vec2<f32>(0.82, 0.57)) * 14.0) * 14.0 * 0.82 * 0.22;
+    let dz = -cos(p.x * 31.0 + sin(p.y * 8.0)) * cos(p.y * 8.0) * 8.0 * 0.48
+        - sin(p.y * 37.0 + sin(p.x * 11.0)) * 37.0 * 0.36
+        - sin(dot(p, vec2<f32>(0.82, 0.57)) * 14.0) * 14.0 * 0.57 * 0.22;
+    return normalize(base + vec3<f32>(dx, 0.0, dz) * 0.018 + vec3<f32>(wave_a + wave_b + wind, 0.0, 0.0) * 0.012);
 }
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
