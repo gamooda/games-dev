@@ -1,10 +1,11 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod audio;
+mod diagnostics;
 mod engine;
 mod render;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use audio::Audio;
 use engine::{GameEvent, GameWorld, Settings};
 use render::Renderer;
@@ -39,7 +40,13 @@ impl App {
             world: GameWorld::new(),
             settings: Settings::default(),
             keys: HashSet::new(),
-            audio: Audio::new(),
+            audio: match Audio::new() {
+                Ok(audio) => Some(audio),
+                Err(error) => {
+                    diagnostics::log_error("Аудиосистема недоступна", &format!("{error:#}"));
+                    None
+                }
+            },
             paused: false,
             settings_open: false,
             exit_requested: false,
@@ -118,7 +125,8 @@ impl App {
                 &mut self.settings_open,
                 &mut self.exit_requested,
             ) {
-                eprintln!("Ошибка рендеринга: {error:#}");
+                diagnostics::report_error("Ошибка рендеринга Frostfall", &format!("{error:#}"));
+                self.exit_requested = true;
             }
         }
         if old_paused != self.paused {
@@ -145,7 +153,7 @@ impl ApplicationHandler for App {
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
-                eprintln!("Не удалось создать окно: {error}");
+                diagnostics::report_error("Ошибка создания окна Frostfall", &format!("{error:#}"));
                 event_loop.exit();
                 return;
             }
@@ -158,7 +166,7 @@ impl ApplicationHandler for App {
                 self.last_update = Instant::now();
             }
             Err(error) => {
-                eprintln!("Не удалось запустить графический движок: {error:#}");
+                diagnostics::report_error("Ошибка запуска графического движка Frostfall", &format!("{error:#}"));
                 event_loop.exit();
             }
         }
@@ -218,9 +226,17 @@ impl ApplicationHandler for App {
     }
 }
 
-fn main() -> Result<()> {
-    let event_loop = EventLoop::new()?;
+fn main() {
+    diagnostics::install_panic_hook();
+    diagnostics::log_info("Запуск Frostfall");
+    if let Err(error) = run() {
+        diagnostics::report_error("Frostfall не удалось запустить", &format!("{error:#}"));
+    }
+}
+
+fn run() -> Result<()> {
+    let event_loop = EventLoop::new().context("Не удалось создать цикл событий Windows")?;
     let mut app = App::new();
-    event_loop.run_app(&mut app)?;
+    event_loop.run_app(&mut app).context("Ошибка основного цикла приложения")?;
     Ok(())
 }

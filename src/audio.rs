@@ -1,3 +1,4 @@
+use anyhow::{Context, Result};
 use rodio::buffer::SamplesBuffer;
 use rodio::{OutputStream, Sink};
 
@@ -7,10 +8,11 @@ pub struct Audio {
 }
 
 impl Audio {
-    pub fn new() -> Option<Self> {
-        let (stream, handle) = OutputStream::try_default().ok()?;
-        let sink = Sink::try_new(&handle).ok()?;
-        Some(Self { _stream: stream, sink })
+    pub fn new() -> Result<Self> {
+        let (stream, handle) =
+            OutputStream::try_default().context("Не найдено устройство вывода звука")?;
+        let sink = Sink::try_new(&handle).context("Не удалось создать аудиоканал")?;
+        Ok(Self { _stream: stream, sink })
     }
 
     pub fn set_volume(&self, volume: f32) {

@@ -1,5 +1,6 @@
+use crate::diagnostics;
 use crate::engine::{Footprint, GameWorld, Settings, GROUND_Y, WORLD_SIZE};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use egui::{Align2, Color32, Id, LayerId, Order, Stroke};
 use glam::{Mat4, Vec3};
@@ -87,42 +88,83 @@ pub struct Renderer {
 
 impl Renderer {
     pub async fn new(window: Arc<Window>) -> Result<Self> {
+        diagnostics::log_info("Создание графической поверхности");
         let size = window.inner_size();
         let instance = wgpu::Instance::default();
-        let surface = instance.create_surface(window.clone())?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
-            .await
-            .ok_or_else(|| anyhow!("Совместимый графический адаптер не найден"))?;
+        let surface = instance
+            .create_surface(window.clone())
+            .context("Не удалось создать графическую поверхность wgpu")?;
+        let high_performance_options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        };
+        let low_power_options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        };
+        let fallback_options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: true,
+        };
+        let adapter = if let Some(adapter) = instance.request_adapter(&high_performance_options).await {
+            adapter
+        } else if let Some(adapter) = instance.request_adapter(&low_power_options).await {
+            adapter
+        } else {
+            instance
+                .request_adapter(&fallback_options)
+                .await
+                .ok_or_else(|| anyhow!("Не найден совместимый графический адаптер. Проверьте драйвер видеокарты и поддержку DirectX 12 или Vulkan."))?
+        };
+        let adapter_info = adapter.get_info();
+        diagnostics::log_info(&format!(
+            "Графический адаптер: {} | тип: {:?} | драйвер: {} | API: {:?}",
+            adapter_info.name,
+            adapter_info.device_type,
+            adapter_info.driver,
+            adapter_info.backend
+        ));
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
-                    label: Some("Games Dev Device"),
+                    label: Some("Frostfall Graphics Device"),
                     required_features: wgpu::Features::empty(),
                     required_limits: wgpu::Limits::downlevel_defaults(),
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
                 },
                 None,
             )
-            .await?;
+            .await
+            .context("Видеодрайвер не смог создать wgpu device")?;
+        device.on_uncaptured_error(Arc::new(|error| {
+            let message = format!("{error}");
+            diagnostics::log_error("Необработанная ошибка wgpu", &message);
+            diagnostics::show_error("Frostfall — ошибка графики", &message);
+        }));
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let capabilities = surface.get_capabilities(&adapter);
         let format = capabilities
             .formats
             .iter()
             .copied()
             .find(wgpu::TextureFormat::is_srgb)
-            .unwrap_or(capabilities.formats[0]);
+            .or_else(|| capabilities.formats.first().copied())
+            .ok_or_else(|| anyhow!("Видеодрайвер не предоставил поддерживаемый формат поверхности"))?;
+        let alpha_mode = capabilities
+            .alpha_modes
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow!("Видеодрайвер не предоставил режим альфа-канала для поверхности"))?;
         let mut config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode: capabilities.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
@@ -255,6 +297,7 @@ impl Renderer {
             label: Some("Snow Deformation Compute Shader"),
             source: wgpu::ShaderSource::Wgsl(SNOW_COMPUTE.into()),
         });
+        ensure_shader_compiled(&compute_shader, "Вычислительный шейдер деформации снега").await?;
         let compute_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Snow Compute Pipeline Layout"),
             bind_group_layouts: &[&compute_layout],
@@ -278,6 +321,7 @@ impl Renderer {
             label: Some("Snow Terrain Shader"),
             source: wgpu::ShaderSource::Wgsl(TERRAIN_SHADER.into()),
         });
+        ensure_shader_compiled(&terrain_shader, "Шейдер снежной поверхности").await?;
         let terrain_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<[f32; 2]>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -317,6 +361,7 @@ impl Renderer {
             label: Some("Instanced Scene Shader"),
             source: wgpu::ShaderSource::Wgsl(OBJECT_SHADER.into()),
         });
+        ensure_shader_compiled(&object_shader, "Шейдер объектов сцены").await?;
         let mesh_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<MeshVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -361,6 +406,7 @@ impl Renderer {
             label: Some("Falling Snow Shader"),
             source: wgpu::ShaderSource::Wgsl(SNOW_PARTICLE_SHADER.into()),
         });
+        ensure_shader_compiled(&snow_shader, "Шейдер падающего снега").await?;
         let snow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Falling Snow Pipeline"),
             layout: Some(&scene_pipeline_layout),
@@ -433,6 +479,11 @@ impl Renderer {
             Some(4096),
         );
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+
+        if let Some(error) = device.pop_error_scope().await {
+            return Err(anyhow!("Проверка GPU-ресурсов не пройдена: {error}"));
+        }
+        diagnostics::log_info("Графические буферы, bind groups и пайплайны созданы успешно");
 
         config.width = size.width.max(1);
         config.height = size.height.max(1);
@@ -815,6 +866,21 @@ fn draw_ui(ctx: &egui::Context, state: &mut UiState<'_>) {
                     });
                 });
         });
+}
+
+async fn ensure_shader_compiled(shader: &wgpu::ShaderModule, label: &str) -> Result<()> {
+    let info = shader.get_compilation_info().await;
+    let errors = info
+        .messages
+        .iter()
+        .filter(|message| message.message_type == wgpu::CompilationMessageType::Error)
+        .map(|message| format!("{:?}", message))
+        .collect::<Vec<_>>();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!("{label}: {}", errors.join("\\n")))
+    }
 }
 
 fn to_gpu_stamp(stamp: Footprint) -> StampGpu {
