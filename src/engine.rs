@@ -1,0 +1,263 @@
+use glam::{Vec2, Vec3};
+use std::collections::VecDeque;
+use winit::keyboard::KeyCode;
+
+pub const GROUND_Y: f32 = -1.4;
+pub const WORLD_SIZE: f32 = 80.0;
+
+#[derive(Clone, Copy)]
+pub struct Footprint {
+    pub position: Vec2,
+    pub radius: f32,
+    pub strength: f32,
+}
+
+pub struct Settings {
+    pub sensitivity: f32,
+    pub volume: f32,
+    pub snow_quality: f32,
+    pub render_distance: f32,
+    pub fov: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            sensitivity: 0.12,
+            volume: 0.55,
+            snow_quality: 0.75,
+            render_distance: 95.0,
+            fov: 82.0,
+        }
+    }
+}
+
+pub enum GameEvent {
+    Footstep,
+    Landing,
+}
+
+pub struct Player {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub eye_height: f32,
+    pub flashlight: bool,
+    pub grounded: bool,
+    crouched: bool,
+    jump_was_down: bool,
+    step_timer: f32,
+}
+
+pub struct GameWorld {
+    pub player: Player,
+    footprints: VecDeque<Footprint>,
+}
+
+impl GameWorld {
+    pub fn new() -> Self {
+        Self {
+            player: Player {
+                position: Vec3::new(0.0, GROUND_Y, 9.0),
+                velocity: Vec3::ZERO,
+                yaw: 0.0,
+                pitch: 0.0,
+                eye_height: 1.62,
+                flashlight: false,
+                grounded: true,
+                crouched: false,
+                jump_was_down: false,
+                step_timer: 0.0,
+            },
+            footprints: VecDeque::with_capacity(16),
+        }
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        Vec3::new(
+            self.player.yaw.sin() * self.player.pitch.cos(),
+            self.player.pitch.sin(),
+            -self.player.yaw.cos() * self.player.pitch.cos(),
+        )
+        .normalize_or_zero()
+    }
+
+    pub fn camera_position(&self) -> Vec3 {
+        self.player.position + Vec3::Y * self.player.eye_height
+    }
+
+    pub fn mouse_motion(&mut self, dx: f64, dy: f64, sensitivity: f32) {
+        self.player.yaw -= dx as f32 * sensitivity.to_radians();
+        self.player.pitch = (self.player.pitch - dy as f32 * sensitivity.to_radians())
+            .clamp(-1.52, 1.52);
+    }
+
+    pub fn footprints(&self) -> impl Iterator<Item = Footprint> + '_ {
+        self.footprints.iter().copied()
+    }
+
+    fn add_footprint(&mut self, radius: f32, strength: f32) {
+        self.footprints.push_back(Footprint {
+            position: Vec2::new(self.player.position.x, self.player.position.z),
+            radius,
+            strength,
+        });
+        while self.footprints.len() > 16 {
+            self.footprints.pop_front();
+        }
+    }
+
+    fn blocked(x: f32, z: f32) -> bool {
+        let cabins = [
+            (-11.0, -10.0, 3.8, 3.0),
+            (13.0, -16.0, 4.0, 3.0),
+            (21.0, 8.0, 2.5, 2.5),
+        ];
+        cabins.iter().any(|(cx, cz, hx, hz)| {
+            (x - cx).abs() < hx + 0.32 && (z - cz).abs() < hz + 0.32
+        })
+    }
+
+    fn accelerate(velocity: &mut Vec3, wish_dir: Vec3, wish_speed: f32, accel: f32, dt: f32) {
+        if wish_speed <= 0.0 {
+            return;
+        }
+        let current_speed = velocity.dot(wish_dir);
+        let add_speed = wish_speed - current_speed;
+        if add_speed <= 0.0 {
+            return;
+        }
+        let accel_speed = (accel * dt * wish_speed).min(add_speed);
+        *velocity += wish_dir * accel_speed;
+    }
+
+    fn ground_friction(velocity: &mut Vec3, dt: f32) {
+        let speed = Vec2::new(velocity.x, velocity.z).length();
+        if speed < 0.001 {
+            velocity.x = 0.0;
+            velocity.z = 0.0;
+            return;
+        }
+        let control = speed.max(100.0 / 64.0);
+        let drop = control * 4.0 * dt;
+        let new_speed = (speed - drop).max(0.0) / speed;
+        velocity.x *= new_speed;
+        velocity.z *= new_speed;
+    }
+
+    pub fn update(&mut self, dt: f32, keys: &std::collections::HashSet<KeyCode>) -> Vec<GameEvent> {
+        let mut events = Vec::new();
+        let was_grounded = self.player.grounded;
+        let jump_down = keys.contains(&KeyCode::Space);
+        let crouch_down = keys.contains(&KeyCode::ControlLeft)
+            || keys.contains(&KeyCode::ControlRight);
+        let sprint = keys.contains(&KeyCode::ShiftLeft)
+            || keys.contains(&KeyCode::ShiftRight);
+
+        self.player.crouched = crouch_down;
+        let target_eye = if crouch_down { 0.98 } else { 1.62 };
+        self.player.eye_height += (target_eye - self.player.eye_height) * (dt * 7.0).min(1.0);
+
+        let forward = Vec3::new(self.player.yaw.sin(), 0.0, -self.player.yaw.cos());
+        let right = Vec3::new(self.player.yaw.cos(), 0.0, self.player.yaw.sin());
+        let mut wish = Vec3::ZERO;
+        if keys.contains(&KeyCode::KeyW) {
+            wish += forward;
+        }
+        if keys.contains(&KeyCode::KeyS) {
+            wish -= forward;
+        }
+        if keys.contains(&KeyCode::KeyD) {
+            wish += right;
+        }
+        if keys.contains(&KeyCode::KeyA) {
+            wish -= right;
+        }
+
+        let max_speed = if sprint { 450.0 / 64.0 } else { 320.0 / 64.0 };
+        let max_speed = if crouch_down { max_speed * 0.42 } else { max_speed };
+        let wish_speed = wish.length().min(1.0) * max_speed;
+        let wish_dir = wish.normalize_or_zero();
+
+        if self.player.grounded {
+            self.player.velocity.y = 0.0;
+            Self::ground_friction(&mut self.player.velocity, dt);
+        }
+
+        if wish_speed > 0.0 {
+            if self.player.grounded {
+                Self::accelerate(&mut self.player.velocity, wish_dir, wish_speed, 10.0, dt);
+            } else {
+                let capped_speed = wish_speed.min(30.0 / 64.0);
+                let current_speed = self.player.velocity.dot(wish_dir);
+                let add_speed = capped_speed - current_speed;
+                if add_speed > 0.0 {
+                    let accel_speed = (10.0 * wish_speed * dt).min(add_speed);
+                    self.player.velocity += wish_dir * accel_speed;
+                }
+            }
+        }
+
+        if jump_down && !self.player.jump_was_down && self.player.grounded {
+            self.player.velocity.y = 301.0 / 64.0;
+            self.player.grounded = false;
+            self.add_footprint(0.58, 0.55);
+        }
+        self.player.jump_was_down = jump_down;
+
+        self.player.velocity.y -= (600.0 / 64.0) * dt;
+
+        let old_position = self.player.position;
+        let next_x = old_position.x + self.player.velocity.x * dt;
+        if !Self::blocked(next_x, old_position.z) {
+            self.player.position.x = next_x;
+        } else {
+            self.player.velocity.x = 0.0;
+        }
+        let next_z = old_position.z + self.player.velocity.z * dt;
+        if !Self::blocked(self.player.position.x, next_z) {
+            self.player.position.z = next_z;
+        } else {
+            self.player.velocity.z = 0.0;
+        }
+        self.player.position.y += self.player.velocity.y * dt;
+
+        if self.player.position.y <= GROUND_Y {
+            self.player.position.y = GROUND_Y;
+            self.player.velocity.y = 0.0;
+            self.player.grounded = true;
+        } else {
+            self.player.grounded = false;
+        }
+
+        if !was_grounded && self.player.grounded {
+            self.add_footprint(0.9, 1.0);
+            events.push(GameEvent::Landing);
+        }
+
+        let horizontal_speed = Vec2::new(self.player.velocity.x, self.player.velocity.z).length();
+        if self.player.grounded && horizontal_speed > 0.35 {
+            self.player.step_timer += dt;
+            let step_period = if sprint { 0.34 } else if crouch_down { 0.62 } else { 0.48 };
+            if self.player.step_timer >= step_period {
+                self.player.step_timer -= step_period;
+                self.add_footprint(if sprint { 0.44 } else { 0.34 }, if sprint { 0.72 } else { 0.48 });
+                events.push(GameEvent::Footstep);
+            }
+        } else {
+            self.player.step_timer = 0.0;
+        }
+
+        if self.player.position.x.abs() > 38.0 {
+            self.player.position.x = self.player.position.x.clamp(-38.0, 38.0);
+            self.player.velocity.x = 0.0;
+        }
+        if self.player.position.z.abs() > 38.0 {
+            self.player.position.z = self.player.position.z.clamp(-38.0, 38.0);
+            self.player.velocity.z = 0.0;
+        }
+
+        events
+    }
+}

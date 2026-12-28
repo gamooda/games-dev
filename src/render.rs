@@ -1,0 +1,1146 @@
+use crate::engine::{Footprint, GameWorld, Settings, GROUND_Y, WORLD_SIZE};
+use anyhow::{anyhow, Result};
+use bytemuck::{Pod, Zeroable};
+use egui::{Align2, Color32, Id, LayerId, Order, Stroke};
+use glam::{Mat4, Vec3};
+use std::sync::Arc;
+use std::time::Instant;
+use wgpu::util::DeviceExt;
+use winit::event::WindowEvent;
+use winit::window::Window;
+
+const GRID: u32 = 128;
+const STAMP_COUNT: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SceneUniform {
+    view_projection: [[f32; 4]; 4],
+    camera: [f32; 4],
+    forward: [f32; 4],
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct StampGpu {
+    position: [f32; 2],
+    radius: f32,
+    strength: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ComputeUniform {
+    count: u32,
+    world_size: f32,
+    decay: f32,
+    padding: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MeshVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Instance {
+    position: [f32; 3],
+    scale: [f32; 3],
+    color: [f32; 4],
+}
+
+pub struct Renderer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    depth_view: wgpu::TextureView,
+    egui_context: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    uniform_buffer: wgpu::Buffer,
+    scene_bind_group: wgpu::BindGroup,
+    height_buffer: wgpu::Buffer,
+    stamp_buffer: wgpu::Buffer,
+    compute_pipeline: wgpu::ComputePipeline,
+    compute_bind_group: wgpu::BindGroup,
+    compute_uniform_buffer: wgpu::Buffer,
+    terrain_pipeline: wgpu::RenderPipeline,
+    terrain_vertex_buffer: wgpu::Buffer,
+    terrain_index_buffer: wgpu::Buffer,
+    terrain_index_count: u32,
+    object_pipeline: wgpu::RenderPipeline,
+    cube_vertex_buffer: wgpu::Buffer,
+    pine_vertex_buffer: wgpu::Buffer,
+    instance_buffer: wgpu::Buffer,
+    cube_vertex_count: u32,
+    pine_vertex_count: u32,
+    cube_instance_count: u32,
+    pine_instance_count: u32,
+    snow_pipeline: wgpu::RenderPipeline,
+    start_time: Instant,
+}
+
+impl Renderer {
+    pub async fn new(window: Arc<Window>) -> Result<Self> {
+        let size = window.inner_size();
+        let instance = wgpu::Instance::default();
+        let surface = instance.create_surface(window.clone())?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or_else(|| anyhow!("Совместимый графический адаптер не найден"))?;
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("Games Dev Device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::downlevel_defaults(),
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                },
+                None,
+            )
+            .await?;
+        let capabilities = surface.get_capabilities(&adapter);
+        let format = capabilities
+            .formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .unwrap_or(capabilities.formats[0]);
+        let mut config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: capabilities.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+        let depth_view = Self::create_depth_view(&device, config.width, config.height);
+
+        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Scene Uniform"),
+            contents: bytemuck::bytes_of(&SceneUniform::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let height_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("GPU Snow Height Map"),
+            size: (GRID * GRID * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let stamp_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Snow Footprints"),
+            size: (STAMP_COUNT * std::mem::size_of::<StampGpu>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let compute_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Snow Compute Settings"),
+            contents: bytemuck::bytes_of(&ComputeUniform {
+                count: 0,
+                world_size: WORLD_SIZE,
+                decay: 0.9996,
+                padding: 0.0,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Scene Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Scene Bind Group"),
+            layout: &scene_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: height_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Snow Compute Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let compute_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Snow Compute Bind Group"),
+            layout: &compute_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: height_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: stamp_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: compute_uniform_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Snow Deformation Compute Shader"),
+            source: wgpu::ShaderSource::Wgsl(SNOW_COMPUTE.into()),
+        });
+        let compute_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Snow Compute Pipeline Layout"),
+            bind_group_layouts: &[&compute_layout],
+            push_constant_ranges: &[],
+        });
+        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Snow Deformation Pipeline"),
+            layout: Some(&compute_pipeline_layout),
+            module: &compute_shader,
+            entry_point: "main",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let scene_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Scene Pipeline Layout"),
+            bind_group_layouts: &[&scene_layout],
+            push_constant_ranges: &[],
+        });
+        let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Snow Terrain Shader"),
+            source: wgpu::ShaderSource::Wgsl(TERRAIN_SHADER.into()),
+        });
+        let terrain_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<[f32; 2]>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+        };
+        let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Snow Terrain Pipeline"),
+            layout: Some(&scene_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &terrain_shader,
+                entry_point: "vs_main",
+                buffers: &[terrain_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &terrain_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(Self::depth_state(true)),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let object_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Instanced Scene Shader"),
+            source: wgpu::ShaderSource::Wgsl(OBJECT_SHADER.into()),
+        });
+        let mesh_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<MeshVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+        };
+        let instance_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Instance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![2 => Float32x3, 3 => Float32x3, 4 => Float32x4],
+        };
+        let object_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Instanced Objects Pipeline"),
+            layout: Some(&scene_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &object_shader,
+                entry_point: "vs_main",
+                buffers: &[mesh_layout, instance_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &object_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(Self::depth_state(true)),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let snow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Falling Snow Shader"),
+            source: wgpu::ShaderSource::Wgsl(SNOW_PARTICLE_SHADER.into()),
+        });
+        let snow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Falling Snow Pipeline"),
+            layout: Some(&scene_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &snow_shader,
+                entry_point: "vs_main",
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &snow_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(Self::depth_state(false)),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let terrain_vertices = build_terrain_vertices();
+        let terrain_indices = build_terrain_indices();
+        let terrain_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Terrain Grid Vertices"),
+            contents: bytemuck::cast_slice(&terrain_vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let terrain_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Terrain Grid Indices"),
+            contents: bytemuck::cast_slice(&terrain_indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let cube_vertices = build_cube();
+        let pine_vertices = build_pine();
+        let (instances, cube_instance_count, pine_instance_count) = build_instances();
+        let cube_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Cube Mesh"),
+            contents: bytemuck::cast_slice(&cube_vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let pine_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Pine Mesh"),
+            contents: bytemuck::cast_slice(&pine_vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Scene Instances"),
+            contents: bytemuck::cast_slice(&instances),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
+        let egui_context = egui::Context::default();
+        egui_context.set_visuals(egui::Visuals::dark());
+        let egui_state = egui_winit::State::new(
+            egui_context.clone(),
+            egui::ViewportId::ROOT,
+            window.as_ref(),
+            Some(window.scale_factor() as f32),
+            None,
+            Some(4096),
+        );
+        let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
+
+        config.width = size.width.max(1);
+        config.height = size.height.max(1);
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            depth_view,
+            egui_context,
+            egui_state,
+            egui_renderer,
+            uniform_buffer,
+            scene_bind_group,
+            height_buffer,
+            stamp_buffer,
+            compute_pipeline,
+            compute_bind_group,
+            compute_uniform_buffer,
+            terrain_pipeline,
+            terrain_vertex_buffer,
+            terrain_index_buffer,
+            terrain_index_count: terrain_indices.len() as u32,
+            object_pipeline,
+            cube_vertex_buffer,
+            pine_vertex_buffer,
+            instance_buffer,
+            cube_vertex_count: cube_vertices.len() as u32,
+            pine_vertex_count: pine_vertices.len() as u32,
+            cube_instance_count,
+            pine_instance_count,
+            snow_pipeline,
+            start_time: Instant::now(),
+        })
+    }
+
+    fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Scene Depth"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth24Plus,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        texture.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    fn depth_state(write: bool) -> wgpu::DepthStencilState {
+        wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth24Plus,
+            depth_write_enabled: write,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }
+    }
+
+    pub fn handle_window_event(&mut self, window: &Window, event: &WindowEvent) {
+        let _ = self.egui_state.on_window_event(window, event);
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+        self.depth_view = Self::create_depth_view(&self.device, width, height);
+    }
+
+    pub fn render(
+        &mut self,
+        window: &Window,
+        world: &GameWorld,
+        settings: &mut Settings,
+        paused: &mut bool,
+        settings_open: &mut bool,
+        exit_requested: &mut bool,
+    ) -> Result<()> {
+        let camera = world.camera_position();
+        let forward = world.forward();
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        let projection = Mat4::perspective_rh(
+            settings.fov.to_radians(),
+            aspect,
+            0.05,
+            settings.render_distance.max(25.0),
+        );
+        let view = Mat4::look_at_rh(camera, camera + forward, Vec3::Y);
+        let uniform = SceneUniform {
+            view_projection: (projection * view).to_cols_array_2d(),
+            camera: [camera.x, camera.y, camera.z, 1.0],
+            forward: [forward.x, forward.y, forward.z, 0.0],
+            params: [
+                settings.render_distance,
+                if world.player.flashlight { 1.0 } else { 0.0 },
+                self.start_time.elapsed().as_secs_f32(),
+                settings.snow_quality,
+            ],
+        };
+        self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+
+        let mut stamps = [StampGpu::zeroed(); STAMP_COUNT];
+        let mut stamp_count = 0u32;
+        for (index, footprint) in world.footprints().enumerate().take(STAMP_COUNT) {
+            stamps[index] = to_gpu_stamp(footprint);
+            stamp_count += 1;
+        }
+        self.queue.write_buffer(&self.stamp_buffer, 0, bytemuck::cast_slice(&stamps));
+        let compute_uniform = ComputeUniform {
+            count: stamp_count,
+            world_size: WORLD_SIZE,
+            decay: 0.9996,
+            padding: 0.0,
+        };
+        self.queue.write_buffer(
+            &self.compute_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&compute_uniform),
+        );
+
+        let raw_input = self.egui_state.take_egui_input(window);
+        let mut ui_state = UiState {
+            paused,
+            settings_open,
+            exit_requested,
+            settings,
+            flashlight: world.player.flashlight,
+            position: world.player.position,
+        };
+        let output = self.egui_context.run(raw_input, |ctx| draw_ui(ctx, &mut ui_state));
+        self.egui_state
+            .handle_platform_output(window, output.platform_output);
+        let paint_jobs = self.egui_context.tessellate(output.shapes, output.pixels_per_point);
+        for (id, delta) in &output.textures_delta.set {
+            self.egui_renderer
+                .update_texture(&self.device, &self.queue, *id, delta);
+        }
+
+        let frame = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.config);
+                return Ok(());
+            }
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                return Err(anyhow!("Видеопамять исчерпана"));
+            }
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Frame Encoder"),
+        });
+
+        {
+            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("GPU Snow Deformation"),
+                timestamp_writes: None,
+            });
+            compute_pass.set_pipeline(&self.compute_pipeline);
+            compute_pass.set_bind_group(0, &self.compute_bind_group, &[]);
+            compute_pass.dispatch_workgroups(GRID / 8, GRID / 8, 1);
+        }
+
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: window.scale_factor() as f32,
+        };
+        let user_commands = self.egui_renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &paint_jobs,
+            &screen_descriptor,
+        );
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Winter Scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.68,
+                            g: 0.78,
+                            b: 0.86,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, &self.scene_bind_group, &[]);
+            pass.set_pipeline(&self.terrain_pipeline);
+            pass.set_vertex_buffer(0, self.terrain_vertex_buffer.slice(..));
+            pass.set_index_buffer(self.terrain_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.terrain_index_count, 0, 0..1);
+
+            pass.set_pipeline(&self.object_pipeline);
+            pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+            pass.set_vertex_buffer(0, self.cube_vertex_buffer.slice(..));
+            pass.draw(0..self.cube_vertex_count, 0..self.cube_instance_count);
+            pass.set_vertex_buffer(0, self.pine_vertex_buffer.slice(..));
+            pass.draw(
+                0..self.pine_vertex_count,
+                self.cube_instance_count..self.cube_instance_count + self.pine_instance_count,
+            );
+
+            pass.set_pipeline(&self.snow_pipeline);
+            let snow_count = (settings.snow_quality.clamp(0.1, 1.0) * 820.0) as u32;
+            pass.draw(0..snow_count * 6, 0..1);
+        }
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Russian Interface"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.egui_renderer.render(
+                &mut pass.forget_lifetime(),
+                &paint_jobs,
+                &screen_descriptor,
+            );
+        }
+
+        self.queue
+            .submit(user_commands.into_iter().chain(std::iter::once(encoder.finish())));
+        frame.present();
+        for id in &output.textures_delta.free {
+            self.egui_renderer.free_texture(id);
+        }
+        Ok(())
+    }
+}
+
+struct UiState<'a> {
+    paused: &'a mut bool,
+    settings_open: &'a mut bool,
+    exit_requested: &'a mut bool,
+    settings: &'a mut Settings,
+    flashlight: bool,
+    position: Vec3,
+}
+
+fn draw_ui(ctx: &egui::Context, state: &mut UiState<'_>) {
+    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("hud")));
+    if !*state.paused {
+        let center = ctx.screen_rect().center();
+        painter.line_segment(
+            [center - egui::vec2(7.0, 0.0), center - egui::vec2(2.0, 0.0)],
+            Stroke::new(1.3, Color32::from_white_alpha(220)),
+        );
+        painter.line_segment(
+            [center + egui::vec2(2.0, 0.0), center + egui::vec2(7.0, 0.0)],
+            Stroke::new(1.3, Color32::from_white_alpha(220)),
+        );
+        painter.line_segment(
+            [center - egui::vec2(0.0, 7.0), center - egui::vec2(0.0, 2.0)],
+            Stroke::new(1.3, Color32::from_white_alpha(220)),
+        );
+        painter.line_segment(
+            [center + egui::vec2(0.0, 2.0), center + egui::vec2(0.0, 7.0)],
+            Stroke::new(1.3, Color32::from_white_alpha(220)),
+        );
+        egui::Area::new(Id::new("game_status"))
+            .anchor(Align2::LEFT_TOP, egui::vec2(18.0, 16.0))
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_black_alpha(115))
+                    .inner_margin(egui::Margin::same(9.0))
+                    .rounding(egui::Rounding::same(3.0))
+                    .show(ui, |ui| {
+                        ui.label("ЗИМНИЙ ПЕРЕХОД");
+                        ui.label(if state.flashlight {
+                            "ФОНАРИК: ВКЛ"
+                        } else {
+                            "ФОНАРИК: ВЫКЛ"
+                        });
+                        ui.label(format!(
+                            "ПОЗИЦИЯ: {:.1} / {:.1}",
+                            state.position.x, state.position.z
+                        ));
+                    });
+            });
+        return;
+    }
+
+    painter.rect_filled(
+        ctx.screen_rect(),
+        0.0,
+        Color32::from_rgba_unmultiplied(5, 8, 13, 218),
+    );
+    egui::Area::new(Id::new("pause_menu"))
+        .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(Color32::from_rgb(24, 29, 36))
+                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(95, 110, 122)))
+                .inner_margin(egui::Margin::same(24.0))
+                .rounding(egui::Rounding::same(4.0))
+                .show(ui, |ui| {
+                    ui.set_width(360.0);
+                    ui.vertical_centered(|ui| {
+                        ui.heading("ЗИМНИЙ ПЕРЕХОД");
+                        ui.add_space(5.0);
+                        ui.label("МЕНЮ ПАУЗЫ");
+                        ui.add_space(22.0);
+                        if *state.settings_open {
+                            ui.heading("НАСТРОЙКИ");
+                            ui.add_space(14.0);
+                            ui.add(
+                                egui::Slider::new(&mut state.settings.sensitivity, 0.03..=0.35)
+                                    .text("Чувствительность мыши"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut state.settings.volume, 0.0..=1.0)
+                                    .text("Громкость звука"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut state.settings.snow_quality, 0.1..=1.0)
+                                    .text("Качество снега"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut state.settings.render_distance, 35.0..=150.0)
+                                    .text("Дальность прорисовки"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut state.settings.fov, 65.0..=110.0)
+                                    .text("Угол обзора"),
+                            );
+                            ui.add_space(14.0);
+                            if ui.add_sized([280.0, 38.0], egui::Button::new("НАЗАД")).clicked() {
+                                *state.settings_open = false;
+                            }
+                        } else {
+                            if ui.add_sized([280.0, 42.0], egui::Button::new("ПРОДОЛЖИТЬ ИГРУ")).clicked() {
+                                *state.paused = false;
+                            }
+                            ui.add_space(8.0);
+                            if ui.add_sized([280.0, 42.0], egui::Button::new("НАСТРОЙКИ")).clicked() {
+                                *state.settings_open = true;
+                            }
+                            ui.add_space(8.0);
+                            if ui.add_sized([280.0, 42.0], egui::Button::new("ВЫЙТИ ИЗ ИГРЫ")).clicked() {
+                                *state.exit_requested = true;
+                            }
+                        }
+                        ui.add_space(12.0);
+                        ui.label("WASD — движение   •   Мышь — обзор");
+                    });
+                });
+        });
+}
+
+fn to_gpu_stamp(stamp: Footprint) -> StampGpu {
+    StampGpu {
+        position: [stamp.position.x, stamp.position.y],
+        radius: stamp.radius,
+        strength: stamp.strength,
+    }
+}
+
+fn build_terrain_vertices() -> Vec<[f32; 2]> {
+    let mut vertices = Vec::with_capacity((GRID * GRID) as usize);
+    for z in 0..GRID {
+        for x in 0..GRID {
+            let px = x as f32 / (GRID - 1) as f32 * WORLD_SIZE - WORLD_SIZE * 0.5;
+            let pz = z as f32 / (GRID - 1) as f32 * WORLD_SIZE - WORLD_SIZE * 0.5;
+            vertices.push([px, pz]);
+        }
+    }
+    vertices
+}
+
+fn build_terrain_indices() -> Vec<u32> {
+    let mut indices = Vec::with_capacity(((GRID - 1) * (GRID - 1) * 6) as usize);
+    for z in 0..GRID - 1 {
+        for x in 0..GRID - 1 {
+            let a = z * GRID + x;
+            let b = a + 1;
+            let c = a + GRID;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+    indices
+}
+
+fn build_cube() -> Vec<MeshVertex> {
+    let faces = [
+        (Vec3::Z, [Vec3::new(-0.5, -0.5, 0.5), Vec3::new(0.5, -0.5, 0.5), Vec3::new(0.5, 0.5, 0.5), Vec3::new(-0.5, 0.5, 0.5)]),
+        (-Vec3::Z, [Vec3::new(0.5, -0.5, -0.5), Vec3::new(-0.5, -0.5, -0.5), Vec3::new(-0.5, 0.5, -0.5), Vec3::new(0.5, 0.5, -0.5)]),
+        (Vec3::X, [Vec3::new(0.5, -0.5, 0.5), Vec3::new(0.5, -0.5, -0.5), Vec3::new(0.5, 0.5, -0.5), Vec3::new(0.5, 0.5, 0.5)]),
+        (-Vec3::X, [Vec3::new(-0.5, -0.5, -0.5), Vec3::new(-0.5, -0.5, 0.5), Vec3::new(-0.5, 0.5, 0.5), Vec3::new(-0.5, 0.5, -0.5)]),
+        (Vec3::Y, [Vec3::new(-0.5, 0.5, 0.5), Vec3::new(0.5, 0.5, 0.5), Vec3::new(0.5, 0.5, -0.5), Vec3::new(-0.5, 0.5, -0.5)]),
+        (-Vec3::Y, [Vec3::new(-0.5, -0.5, -0.5), Vec3::new(0.5, -0.5, -0.5), Vec3::new(0.5, -0.5, 0.5), Vec3::new(-0.5, -0.5, 0.5)]),
+    ];
+    let mut vertices = Vec::with_capacity(36);
+    for (normal, points) in faces {
+        for index in [0usize, 1, 2, 0, 2, 3] {
+            let p = points[index];
+            vertices.push(MeshVertex {
+                position: p.to_array(),
+                normal: normal.to_array(),
+            });
+        }
+    }
+    vertices
+}
+
+fn build_pine() -> Vec<MeshVertex> {
+    let mut vertices = Vec::new();
+    let sides = 12;
+    for (base, tip, radius) in [(0.0f32, 0.58f32, 0.5f32), (0.22, 0.82, 0.38), (0.48, 1.0, 0.26)] {
+        for side in 0..sides {
+            let a0 = side as f32 / sides as f32 * std::f32::consts::TAU;
+            let a1 = (side + 1) as f32 / sides as f32 * std::f32::consts::TAU;
+            let p0 = Vec3::new(a0.cos() * radius, base, a0.sin() * radius);
+            let p1 = Vec3::new(a1.cos() * radius, base, a1.sin() * radius);
+            let top = Vec3::new(0.0, tip, 0.0);
+            let normal = (p1 - p0).cross(top - p0).normalize_or_zero();
+            for point in [p0, p1, top] {
+                vertices.push(MeshVertex {
+                    position: point.to_array(),
+                    normal: normal.to_array(),
+                });
+            }
+        }
+    }
+    vertices
+}
+
+fn build_instances() -> (Vec<Instance>, u32, u32) {
+    let mut cubes = Vec::new();
+    let mut pines = Vec::new();
+    let mut add_cube = |position: [f32; 3], scale: [f32; 3], color: [f32; 4]| {
+        cubes.push(Instance { position, scale, color });
+    };
+    let ground = GROUND_Y;
+
+    add_cube([-11.0, ground + 1.8, -10.0], [7.6, 3.6, 6.0], [0.34, 0.29, 0.23, 1.0]);
+    add_cube([-11.0, ground + 3.9, -10.0], [8.0, 0.65, 6.4], [0.24, 0.27, 0.29, 1.0]);
+    add_cube([-12.7, ground + 1.4, -6.92], [1.3, 1.3, 0.08], [0.18, 0.32, 0.39, 1.0]);
+    add_cube([-9.3, ground + 1.4, -6.92], [1.3, 1.3, 0.08], [0.18, 0.32, 0.39, 1.0]);
+    add_cube([-11.0, ground + 0.8, -6.87], [1.0, 1.6, 0.12], [0.18, 0.16, 0.14, 1.0]);
+
+    add_cube([13.0, ground + 1.7, -16.0], [8.0, 3.4, 6.0], [0.39, 0.42, 0.43, 1.0]);
+    add_cube([13.0, ground + 3.55, -16.0], [8.5, 0.35, 6.5], [0.28, 0.32, 0.34, 1.0]);
+    add_cube([21.0, ground + 1.2, 8.0], [5.0, 2.4, 5.0], [0.3, 0.34, 0.36, 1.0]);
+
+    for (x, z) in [(-25.0, -20.0), (-30.0, -7.0), (-24.0, 8.0), (-28.0, 25.0), (-17.0, 30.0), (0.0, 31.0), (18.0, 29.0), (30.0, 24.0), (31.0, 4.0), (29.0, -16.0), (25.0, -30.0), (6.0, -31.0), (-13.0, -29.0), (-35.0, 0.0), (35.0, -25.0), (35.0, 18.0), (-4.0, -24.0), (8.0, 20.0), (-22.0, 18.0), (24.0, -3.0)] {
+        pines.push(Instance {
+            position: [x, ground, z],
+            scale: [3.2, 5.5, 3.2],
+            color: [0.13, 0.27, 0.22, 1.0],
+        });
+    }
+    for (x, z) in [(-7.0, -24.0), (17.0, -25.0), (29.0, 12.0), (-29.0, 12.0)] {
+        add_cube([x, ground + 2.2, z], [0.18, 4.4, 0.18], [0.22, 0.23, 0.23, 1.0]);
+        add_cube([x, ground + 4.35, z], [0.7, 0.22, 0.7], [0.93, 0.83, 0.62, 1.0]);
+    }
+    let cube_count = cubes.len() as u32;
+    let pine_count = pines.len() as u32;
+    cubes.extend(pines);
+    (cubes, cube_count, pine_count)
+}
+
+const SNOW_COMPUTE: &str = r#"
+struct Stamp {
+    position: vec2<f32>,
+    radius: f32,
+    strength: f32,
+}
+struct Controls {
+    count: u32,
+    world_size: f32,
+    decay: f32,
+    padding: f32,
+}
+@group(0) @binding(0) var<storage, read_write> heights: array<f32>;
+@group(0) @binding(1) var<storage, read> stamps: array<Stamp>;
+@group(0) @binding(2) var<uniform> controls: Controls;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= 128u || id.y >= 128u) {
+        return;
+    }
+    let index = id.y * 128u + id.x;
+    let uv = vec2<f32>(f32(id.x), f32(id.y)) / 127.0;
+    let world = (uv - vec2<f32>(0.5)) * controls.world_size;
+    var height = heights[index] * controls.decay;
+    for (var i = 0u; i < controls.count; i = i + 1u) {
+        let stamp = stamps[i];
+        let distance = distance(world, stamp.position);
+        let normalized_distance = distance / max(stamp.radius, 0.001);
+        let core = exp(-normalized_distance * normalized_distance * 14.0);
+        let rim_delta = (normalized_distance - 0.82) * 8.5;
+        let rim = exp(-rim_delta * rim_delta);
+        let influence = stamp.strength * (0.105 * rim - 0.43 * core);
+        height = clamp(height + influence, -0.58, 0.24);
+    }
+    heights[index] = height;
+}
+"#;
+
+const TERRAIN_SHADER: &str = r#"
+struct Uniforms {
+    view_projection: mat4x4<f32>,
+    camera: vec4<f32>,
+    forward: vec4<f32>,
+    params: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> heights: array<f32>;
+
+struct VertexInput {
+    @location(0) position: vec2<f32>,
+}
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+}
+fn sample_height(x: i32, y: i32) -> f32 {
+    let sx = clamp(x, 0, 127);
+    let sy = clamp(y, 0, 127);
+    return heights[u32(sy * 128 + sx)];
+}
+@vertex
+fn vs_main(input: VertexInput) -> VertexOutput {
+    let grid = vec2<i32>(round((input.position + vec2<f32>(40.0)) / 80.0 * 127.0));
+    let x = clamp(grid.x, 0, 127);
+    let y = clamp(grid.y, 0, 127);
+    let h = sample_height(x, y);
+    let left = sample_height(x - 1, y);
+    let right = sample_height(x + 1, y);
+    let down = sample_height(x, y - 1);
+    let up = sample_height(x, y + 1);
+    let normal = normalize(vec3<f32>(left - right, 1.2, down - up));
+    let world = vec3<f32>(input.position.x, -1.4 + h, input.position.y);
+    var output: VertexOutput;
+    output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
+    output.world_position = world;
+    output.normal = normal;
+    return output;
+}
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let sun = normalize(vec3<f32>(-0.38, 0.84, -0.28));
+    let diffuse = max(dot(normalize(input.normal), sun), 0.0);
+    let view_distance = distance(input.world_position, u.camera.xyz);
+    let view_direction = normalize(u.camera.xyz - input.world_position);
+    let snow_color = vec3<f32>(0.79, 0.86, 0.91);
+    let specular = pow(max(dot(reflect(-sun, normalize(input.normal)), view_direction), 0.0), 42.0) * 0.22;
+    var lit = snow_color * (0.54 + diffuse * 0.47) + vec3<f32>(specular);
+    if (u.params.y > 0.5) {
+        let to_pixel = normalize(input.world_position - u.camera.xyz);
+        let cone = dot(to_pixel, normalize(u.forward.xyz));
+        let beam = smoothstep(0.94, 0.985, cone) * (1.0 - smoothstep(2.0, 24.0, view_distance));
+        lit += vec3<f32>(0.85, 0.9, 1.0) * beam * 1.2;
+    }
+    let fog = smoothstep(u.params.x * 0.32, u.params.x, view_distance);
+    let fog_color = vec3<f32>(0.72, 0.82, 0.89);
+    return vec4<f32>(mix(lit, fog_color, fog), 1.0);
+}
+"#;
+
+const OBJECT_SHADER: &str = r#"
+struct Uniforms {
+    view_projection: mat4x4<f32>,
+    camera: vec4<f32>,
+    forward: vec4<f32>,
+    params: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> heights: array<f32>;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) instance_position: vec3<f32>,
+    @location(3) instance_scale: vec3<f32>,
+    @location(4) color: vec4<f32>,
+}
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+}
+@vertex
+fn vs_main(input: VertexInput) -> VertexOutput {
+    let world = input.instance_position + input.position * input.instance_scale;
+    var output: VertexOutput;
+    output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
+    output.world_position = world;
+    output.normal = normalize(input.normal / max(input.instance_scale, vec3<f32>(0.001)));
+    output.color = input.color;
+    return output;
+}
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let sun = normalize(vec3<f32>(-0.38, 0.84, -0.28));
+    let diffuse = max(dot(normalize(input.normal), sun), 0.0);
+    let view_distance = distance(input.world_position, u.camera.xyz);
+    let view_direction = normalize(u.camera.xyz - input.world_position);
+    let point_a = vec3<f32>(-7.0, 1.2, -24.0);
+    let point_b = vec3<f32>(17.0, 1.2, -25.0);
+    let lamp_a = 1.4 / (1.0 + distance(input.world_position, point_a) * 0.24);
+    let lamp_b = 1.4 / (1.0 + distance(input.world_position, point_b) * 0.24);
+    var lit = input.color.rgb * (0.42 + diffuse * 0.68);
+    lit += input.color.rgb * (lamp_a + lamp_b) * 0.16;
+    if (u.params.y > 0.5) {
+        let to_pixel = normalize(input.world_position - u.camera.xyz);
+        let cone = dot(to_pixel, normalize(u.forward.xyz));
+        let beam = smoothstep(0.94, 0.985, cone) * (1.0 - smoothstep(1.5, 22.0, view_distance));
+        lit += vec3<f32>(0.9, 0.93, 1.0) * beam * 1.65;
+    }
+    let reflected = reflect(-sun, normalize(input.normal));
+    let shine = pow(max(dot(reflected, view_direction), 0.0), 24.0) * 0.14;
+    lit += vec3<f32>(shine);
+    let fog = smoothstep(u.params.x * 0.32, u.params.x, view_distance);
+    let fog_color = vec3<f32>(0.72, 0.82, 0.89);
+    return vec4<f32>(mix(lit, fog_color, fog), input.color.a);
+}
+"#;
+
+const SNOW_PARTICLE_SHADER: &str = r#"
+struct Uniforms {
+    view_projection: mat4x4<f32>,
+    camera: vec4<f32>,
+    forward: vec4<f32>,
+    params: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> heights: array<f32>;
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) alpha: f32,
+}
+fn hash(value: f32) -> f32 {
+    return fract(sin(value * 127.1 + 311.7) * 43758.5453);
+}
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    let particle = f32(vertex_index / 6u);
+    let corner_index = vertex_index % 6u;
+    let corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, 1.0)
+    );
+    let seed_a = hash(particle + 1.0);
+    let seed_b = hash(particle + 71.0);
+    let seed_c = hash(particle + 149.0);
+    let time = u.params.z;
+    let fall = fract(time * (0.045 + seed_c * 0.06) + seed_b);
+    var world = vec3<f32>(
+        u.camera.x + (seed_a - 0.5) * 26.0 + sin(time * 0.35 + seed_b * 9.0) * 0.35,
+        u.camera.y + 11.0 - fall * 19.0,
+        u.camera.z + (seed_b - 0.5) * 26.0
+    );
+    let right = normalize(cross(u.forward.xyz, vec3<f32>(0.0, 1.0, 0.0)));
+    let up = normalize(cross(right, u.forward.xyz));
+    let size = 0.018 + seed_c * 0.027;
+    world += right * corners[corner_index].x * size;
+    world += up * corners[corner_index].y * size;
+    var output: VertexOutput;
+    output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
+    output.alpha = 0.3 + seed_a * 0.5;
+    return output;
+}
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.91, 0.96, 1.0, input.alpha);
+}
+"#;
