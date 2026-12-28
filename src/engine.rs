@@ -88,7 +88,7 @@ impl GameWorld {
     }
 
     pub fn mouse_motion(&mut self, dx: f64, dy: f64, sensitivity: f32) {
-        self.player.yaw -= dx as f32 * sensitivity.to_radians();
+        self.player.yaw += dx as f32 * sensitivity.to_radians();
         self.player.pitch = (self.player.pitch - dy as f32 * sensitivity.to_radians())
             .clamp(-1.52, 1.52);
     }
