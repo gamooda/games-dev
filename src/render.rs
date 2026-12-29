@@ -981,8 +981,13 @@ fn build_cube() -> Vec<MeshVertex> {
 
 fn build_pine() -> Vec<MeshVertex> {
     let mut vertices = Vec::new();
-    let sides = 12;
-    for (base, tip, radius) in [(0.0f32, 0.58f32, 0.5f32), (0.22, 0.82, 0.38), (0.48, 1.0, 0.26)] {
+    let sides = 16;
+    for (base, tip, radius) in [
+        (0.0f32, 0.52f32, 0.49f32),
+        (0.18, 0.70, 0.42),
+        (0.38, 0.87, 0.34),
+        (0.60, 1.0, 0.25),
+    ] {
         for side in 0..sides {
             let a0 = side as f32 / sides as f32 * std::f32::consts::TAU;
             let a1 = (side + 1) as f32 / sides as f32 * std::f32::consts::TAU;
@@ -995,6 +1000,31 @@ fn build_pine() -> Vec<MeshVertex> {
                     position: point.to_array(),
                     normal: normal.to_array(),
                 });
+            }
+        }
+    }
+    for layer in 0..6 {
+        let y = 0.10 + layer as f32 * 0.145;
+        let radius = 0.47 * (1.0 - y * 0.78);
+        for side in 0..16 {
+            let angle = side as f32 / 16.0 * std::f32::consts::TAU;
+            let radial = Vec3::new(angle.cos(), 0.0, angle.sin());
+            let tangent = Vec3::new(-angle.sin(), 0.0, angle.cos());
+            let root = radial * (radius * 0.18) + Vec3::Y * y;
+            let outer = radial * (radius * 1.04) + Vec3::Y * (y - 0.035);
+            let tip = radial * (radius * 1.38) + Vec3::Y * (y + 0.075);
+            let wing = tangent * (radius * 0.24);
+            for (a, b, c) in [
+                (root, outer + wing, tip),
+                (root, tip, outer - wing),
+            ] {
+                let normal = (b - a).cross(c - a).normalize_or_zero();
+                for point in [a, b, c] {
+                    vertices.push(MeshVertex {
+                        position: point.to_array(),
+                        normal: normal.to_array(),
+                    });
+                }
             }
         }
     }
@@ -1020,6 +1050,7 @@ fn build_instances() -> (Vec<Instance>, u32, u32) {
     add_cube([21.0, ground + 1.2, 8.0], [5.0, 2.4, 5.0], [0.3, 0.34, 0.36, 1.0]);
 
     for (x, z) in [(-25.0, -20.0), (-30.0, -7.0), (-24.0, 8.0), (-28.0, 25.0), (-17.0, 30.0), (0.0, 31.0), (18.0, 29.0), (30.0, 24.0), (31.0, 4.0), (29.0, -16.0), (25.0, -30.0), (6.0, -31.0), (-13.0, -29.0), (-35.0, 0.0), (35.0, -25.0), (35.0, 18.0), (-4.0, -24.0), (8.0, 20.0), (-22.0, 18.0), (24.0, -3.0)] {
+        add_cube([x, ground + 1.1, z], [0.30, 2.2, 0.30], [0.28, 0.14, 0.075, 1.0]);
         pines.push(Instance {
             position: [x, ground, z],
             scale: [3.2, 5.5, 3.2],
@@ -1028,7 +1059,7 @@ fn build_instances() -> (Vec<Instance>, u32, u32) {
     }
     for (x, z) in [(-7.0, -24.0), (17.0, -25.0), (29.0, 12.0), (-29.0, 12.0)] {
         add_cube([x, ground + 2.2, z], [0.18, 4.4, 0.18], [0.22, 0.23, 0.23, 1.0]);
-        add_cube([x, ground + 4.35, z], [0.7, 0.22, 0.7], [0.93, 0.83, 0.62, 1.0]);
+        add_cube([x, ground + 4.35, z], [0.7, 0.22, 0.7], [0.93, 0.89, 0.74, 1.0]);
     }
     drop(add_cube);
     let cube_count = cubes.len() as u32;
@@ -1099,36 +1130,45 @@ fn sample_height(x: i32, y: i32) -> f32 {
     return heights[u32(clamp(y, 0, 127) * 128 + clamp(x, 0, 127))];
 }
 fn hash21(p: vec2<f32>) -> f32 {
-    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+    var q = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q += vec3<f32>(dot(q, q.yzx + vec3<f32>(33.33)));
+    return fract((q.x + q.y) * q.z);
 }
 fn value_noise(p: vec2<f32>) -> f32 {
     let cell = floor(p);
     let local = fract(p);
-    let blend = local * local * (vec2<f32>(3.0) - 2.0 * local);
+    let blend = local * local * local * (local * (local * 6.0 - vec2<f32>(15.0)) + vec2<f32>(10.0));
     let a = hash21(cell);
     let b = hash21(cell + vec2<f32>(1.0, 0.0));
     let c = hash21(cell + vec2<f32>(0.0, 1.0));
     let d = hash21(cell + vec2<f32>(1.0, 1.0));
     return mix(mix(a, b, blend.x), mix(c, d, blend.x), blend.y);
 }
-fn snow_grain(p: vec2<f32>) -> f32 {
-    let broad = value_noise(p * 1.7);
-    let medium = value_noise(p * 9.0) * 0.42;
-    let fine = value_noise(p * 34.0) * 0.16;
-    let wind = sin(dot(p, vec2<f32>(0.82, 0.57)) * 13.0 + sin(dot(p, vec2<f32>(-0.57, 0.82)) * 4.0)) * 0.07;
-    return broad * 0.38 + medium + fine + wind;
+fn snow_fbm(p: vec2<f32>) -> f32 {
+    var q = p * 1.18;
+    var sum = (value_noise(q) - 0.5) * 0.5;
+    q = vec2<f32>(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * 2.03 + vec2<f32>(17.1, 9.2);
+    sum += (value_noise(q) - 0.5) * 0.25;
+    q = vec2<f32>(q.x * 0.36 + q.y * 0.93, -q.x * 0.93 + q.y * 0.36) * 2.01 + vec2<f32>(11.7, 23.4);
+    sum += (value_noise(q) - 0.5) * 0.125;
+    q = vec2<f32>(q.x * 0.6 + q.y * 0.8, -q.x * 0.8 + q.y * 0.6) * 2.03 + vec2<f32>(31.4, 7.8);
+    sum += (value_noise(q) - 0.5) * 0.0625;
+    return clamp(0.5 + sum * 1.45, 0.0, 1.0);
 }
-fn detail_normal(p: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
-    let wave_a = cos(p.x * 31.0 + sin(p.y * 8.0)) * 0.48;
-    let wave_b = cos(p.y * 37.0 + sin(p.x * 11.0)) * 0.36;
-    let wind = cos(dot(p, vec2<f32>(0.82, 0.57)) * 14.0) * 0.22;
-    let dx = -sin(p.x * 31.0 + sin(p.y * 8.0)) * 31.0 * 0.48
-        - sin(p.x * 11.0) * cos(p.y * 37.0 + sin(p.x * 11.0)) * 11.0 * 0.36
-        - sin(dot(p, vec2<f32>(0.82, 0.57)) * 14.0) * 14.0 * 0.82 * 0.22;
-    let dz = -cos(p.x * 31.0 + sin(p.y * 8.0)) * cos(p.y * 8.0) * 8.0 * 0.48
-        - sin(p.y * 37.0 + sin(p.x * 11.0)) * 37.0 * 0.36
-        - sin(dot(p, vec2<f32>(0.82, 0.57)) * 14.0) * 14.0 * 0.57 * 0.22;
-    return normalize(base + vec3<f32>(dx, 0.0, dz) * 0.018 + vec3<f32>(wave_a + wave_b + wind, 0.0, 0.0) * 0.012);
+fn snow_grain(p: vec2<f32>) -> f32 {
+    let broad = snow_fbm(p);
+    let drift_uv = vec2<f32>(p.x * 0.42 - p.y * 0.91, p.x * 0.91 + p.y * 0.42);
+    let wind_deposit = value_noise(drift_uv * 2.65);
+    let loose_grain = value_noise(p * 13.7);
+    return clamp(broad * 0.72 + wind_deposit * 0.18 + loose_grain * 0.10, 0.0, 1.0);
+}
+fn detail_normal(p: vec2<f32>, base: vec3<f32>, grain: f32) -> vec3<f32> {
+    let delta = 0.035;
+    let grain_x = snow_grain(p + vec2<f32>(delta, 0.0));
+    let grain_z = snow_grain(p + vec2<f32>(0.0, delta));
+    let slope_x = (grain_x - grain) / delta;
+    let slope_z = (grain_z - grain) / delta;
+    return normalize(base + vec3<f32>(-slope_x, 0.0, -slope_z) * 0.012);
 }
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
@@ -1153,36 +1193,41 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let p = input.world_position.xz;
-    let normal = detail_normal(p, normalize(input.normal));
+    let grain = snow_grain(p);
+    let normal = detail_normal(p, normalize(input.normal), grain);
     let sun = normalize(vec3<f32>(-0.38, 0.84, -0.28));
     let view_direction = normalize(u.camera.xyz - input.world_position);
     let diffuse = max(dot(normal, sun), 0.0);
     let view_distance = distance(input.world_position, u.camera.xyz);
-    let grain = snow_grain(p);
-    let cavity = smoothstep(0.015, 0.42, -input.terrain_height);
-    let raised_edge = smoothstep(0.018, 0.13, input.edge_slope) * (1.0 - cavity);
-    let ao = clamp(1.0 - cavity * 0.42 - raised_edge * 0.22, 0.48, 1.0);
-    let snow_color = vec3<f32>(0.78, 0.85, 0.91) * (0.91 + grain * 0.16);
+    let depth = max(-input.terrain_height, 0.0);
+    let cavity = smoothstep(0.012, 0.31, depth);
+    let lifted_rim = smoothstep(0.008, 0.12, max(input.terrain_height, 0.0));
+    let edge_occlusion = smoothstep(0.018, 0.14, input.edge_slope) * (1.0 - cavity);
+    let ao = clamp(1.0 - cavity * 0.48 - edge_occlusion * 0.18 - lifted_rim * 0.08, 0.32, 1.0);
+    let grain_variation = 0.94 + (grain - 0.5) * 0.17;
+    let snow_color = vec3<f32>(0.83, 0.89, 0.96) * grain_variation;
+    let cold_shadow = vec3<f32>(0.39, 0.53, 0.72);
+    let cavity_color = mix(snow_color, cold_shadow, cavity * 0.62);
+    let subsurface_fill = vec3<f32>(0.48, 0.63, 0.82) * cavity * (0.045 + max(dot(-normal, sun), 0.0) * 0.055);
+    var lit = cavity_color * (0.48 + diffuse * 0.62) * ao + subsurface_fill;
     let reflected = reflect(-sun, normal);
-    let rough_specular = pow(max(dot(reflected, view_direction), 0.0), 34.0) * 0.19;
-    let sharp_specular = pow(max(dot(reflected, view_direction), 0.0), 92.0) * 0.13;
-    let crystal_mask = smoothstep(0.986, 0.999, hash21(floor(p * 47.0)));
-    let crystal_glint = crystal_mask * pow(max(dot(reflected, view_direction), 0.0), 38.0);
-    var lit = snow_color * (0.43 + diffuse * 0.61) * ao;
-    lit += vec3<f32>(rough_specular + sharp_specular * 0.7 + crystal_glint * 1.9);
+    let grazing = pow(1.0 - max(dot(normal, sun), 0.0), 16.0);
+    let sparkle_cell = hash21(floor(p * 74.0));
+    let sparkle_mask = smoothstep(0.9986, 0.9998, sparkle_cell) * grazing;
+    let sparkle_angle = pow(max(dot(reflected, view_direction), 0.0), 128.0);
+    lit += vec3<f32>(0.78, 0.88, 1.0) * sparkle_mask * sparkle_angle * 0.85;
     if (u.params.y > 0.5) {
         let to_pixel = normalize(input.world_position - u.camera.xyz);
         let cone = dot(to_pixel, normalize(u.forward.xyz));
         let beam = smoothstep(0.94, 0.985, cone) * (1.0 - smoothstep(2.0, 24.0, view_distance));
-        let flashlight_specular = pow(max(dot(reflect(-to_pixel, normal), view_direction), 0.0), 28.0);
-        lit += vec3<f32>(0.78, 0.86, 1.0) * beam * (0.85 + flashlight_specular * 0.8 + crystal_glint);
+        let flashlight_diffuse = max(dot(normal, -to_pixel), 0.0);
+        lit += vec3<f32>(0.78, 0.86, 1.0) * beam * (0.62 + flashlight_diffuse * 0.32);
     }
     let fog = smoothstep(u.params.x * 0.32, u.params.x, view_distance);
     let fog_color = vec3<f32>(0.72, 0.82, 0.89);
     return vec4<f32>(mix(lit, fog_color, fog), 1.0);
 }
 "#;
-
 const OBJECT_SHADER: &str = r#"
 struct Uniforms {
     view_projection: mat4x4<f32>,
@@ -1206,6 +1251,29 @@ struct VertexOutput {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
 }
+fn object_hash(p: vec2<f32>) -> f32 {
+    var q = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q += vec3<f32>(dot(q, q.yzx + vec3<f32>(33.33)));
+    return fract((q.x + q.y) * q.z);
+}
+fn object_noise(p: vec2<f32>) -> f32 {
+    let cell = floor(p);
+    let local = fract(p);
+    let blend = local * local * local * (local * (local * 6.0 - vec2<f32>(15.0)) + vec2<f32>(10.0));
+    let a = object_hash(cell);
+    let b = object_hash(cell + vec2<f32>(1.0, 0.0));
+    let c = object_hash(cell + vec2<f32>(0.0, 1.0));
+    let d = object_hash(cell + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, blend.x), mix(c, d, blend.x), blend.y);
+}
+fn triplanar_noise(p: vec3<f32>, normal: vec3<f32>, scale: f32) -> f32 {
+    let weights = pow(abs(normal), vec3<f32>(4.0));
+    let total = max(weights.x + weights.y + weights.z, 0.001);
+    let along_x = object_noise(p.zy * scale) * weights.x;
+    let along_y = object_noise(p.xz * scale) * weights.y;
+    let along_z = object_noise(p.xy * scale) * weights.z;
+    return (along_x + along_y + along_z) / total;
+}
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
     let world = input.instance_position + input.position * input.instance_scale;
@@ -1218,31 +1286,57 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 }
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let normal = normalize(input.normal);
     let sun = normalize(vec3<f32>(-0.38, 0.84, -0.28));
-    let diffuse = max(dot(normalize(input.normal), sun), 0.0);
+    let diffuse = max(dot(normal, sun), 0.0);
     let view_distance = distance(input.world_position, u.camera.xyz);
-    let view_direction = normalize(u.camera.xyz - input.world_position);
+    let foliage = input.color.g > input.color.r * 1.35 && input.color.g > input.color.b * 1.05;
+    let bark = input.color.r > input.color.g * 1.45 && input.color.g > input.color.b * 1.4;
+    let wood = input.color.r > input.color.g * 1.05 && input.color.g > input.color.b * 1.05 && !bark;
+    var material = input.color.rgb;
+    if (foliage) {
+        let canopy = object_noise(input.world_position.xz * 15.5);
+        let needles = object_noise(vec2<f32>(input.world_position.y * 32.0, dot(input.world_position.xz, vec2<f32>(2.4, 1.7)) * 19.0));
+        let small_needles = object_noise(input.world_position.xz * 46.0);
+        let clusters = smoothstep(0.58, 0.88, small_needles);
+        material *= 0.64 + canopy * 0.38 + needles * 0.17 + clusters * 0.09;
+        material = mix(material, material * vec3<f32>(0.68, 0.82, 0.72), clusters * 0.42);
+    } else if (bark) {
+        let bark_ridges = object_noise(vec2<f32>(input.world_position.y * 5.2, dot(input.world_position.xz, vec2<f32>(0.73, 0.68)) * 22.0));
+        let bark_fibers = object_noise(vec2<f32>(input.world_position.y * 28.0, dot(input.world_position.xz, vec2<f32>(0.73, 0.68)) * 7.0));
+        let bark_pits = smoothstep(0.76, 0.94, object_noise(input.world_position.xz * 39.0));
+        material *= 0.68 + bark_ridges * 0.42 + bark_fibers * 0.16;
+        material *= 1.0 - bark_pits * 0.12;
+    } else if (wood) {
+        let grain = object_noise(vec2<f32>(dot(input.world_position.xz, vec2<f32>(0.76, 0.65)) * 4.8, input.world_position.y * 8.0));
+        let pores = object_noise(vec2<f32>(dot(input.world_position.xz, vec2<f32>(0.76, 0.65)) * 25.0, input.world_position.y * 3.4));
+        let knots = object_noise(input.world_position.xz * 8.5);
+        material *= 0.72 + grain * 0.42 + pores * 0.12 + knots * 0.08;
+    } else {
+        let concrete = triplanar_noise(input.world_position, normal, 3.7);
+        let aggregate = triplanar_noise(input.world_position, normal, 23.0);
+        let chips = smoothstep(0.78, 0.96, triplanar_noise(input.world_position, normal, 48.0));
+        material *= 0.78 + concrete * 0.35 + aggregate * 0.13;
+        material *= 1.0 - chips * 0.13;
+    }
+    let ambient = 0.34 + max(normal.y, 0.0) * 0.14;
+    var lit = material * (ambient + diffuse * 0.72);
     let point_a = vec3<f32>(-7.0, 1.2, -24.0);
     let point_b = vec3<f32>(17.0, 1.2, -25.0);
     let lamp_a = 1.4 / (1.0 + distance(input.world_position, point_a) * 0.24);
     let lamp_b = 1.4 / (1.0 + distance(input.world_position, point_b) * 0.24);
-    var lit = input.color.rgb * (0.42 + diffuse * 0.68);
-    lit += input.color.rgb * (lamp_a + lamp_b) * 0.16;
+    lit += material * (lamp_a + lamp_b) * 0.13;
     if (u.params.y > 0.5) {
         let to_pixel = normalize(input.world_position - u.camera.xyz);
         let cone = dot(to_pixel, normalize(u.forward.xyz));
         let beam = smoothstep(0.94, 0.985, cone) * (1.0 - smoothstep(1.5, 22.0, view_distance));
-        lit += vec3<f32>(0.9, 0.93, 1.0) * beam * 1.65;
+        lit += vec3<f32>(0.74, 0.83, 1.0) * beam * 1.25;
     }
-    let reflected = reflect(-sun, normalize(input.normal));
-    let shine = pow(max(dot(reflected, view_direction), 0.0), 24.0) * 0.14;
-    lit += vec3<f32>(shine);
     let fog = smoothstep(u.params.x * 0.32, u.params.x, view_distance);
     let fog_color = vec3<f32>(0.72, 0.82, 0.89);
     return vec4<f32>(mix(lit, fog_color, fog), input.color.a);
 }
 "#;
-
 const SNOW_PARTICLE_SHADER: &str = r#"
 struct Uniforms {
     view_projection: mat4x4<f32>,
