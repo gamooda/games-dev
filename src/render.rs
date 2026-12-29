@@ -11,10 +11,12 @@ use wgpu::util::DeviceExt;
 use winit::event::WindowEvent;
 use winit::window::Window;
 
-const GRID: u32 = 512;
+const GRID: u32 = 640;
+const MAP_GRID: u32 = 512;
+const TERRAIN_RENDER_SIZE: f32 = 220.0;
 const STAMP_COUNT: usize = 32;
 const SNOW_PARTICLE_COUNT: u32 = 1600;
-const TERRAIN_CELL_SIZE: f32 = WORLD_SIZE / (GRID - 1) as f32;
+const TERRAIN_CELL_SIZE: f32 = WORLD_SIZE / (MAP_GRID - 1) as f32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -195,7 +197,7 @@ impl Renderer {
         });
         let height_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("GPU Snow Height Map"),
-            size: (GRID * GRID * 4) as u64,
+            size: (MAP_GRID * MAP_GRID * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -661,7 +663,7 @@ impl Renderer {
             ((terrain_center[0] - self.terrain_center[0]) / TERRAIN_CELL_SIZE).round() as i32,
             ((terrain_center[1] - self.terrain_center[1]) / TERRAIN_CELL_SIZE).round() as i32,
         ];
-        self.ring_offset[0] = (self.ring_offset[0] as i32 + shift[0]).rem_euclid(GRID as i32) as u32;
+        self.ring_offset[0] = (self.ring_offset[0] as i32 + shift[0]).rem_euclid(MAP_GRID as i32) as u32;
         self.ring_offset[1] = (self.ring_offset[1] as i32 + shift[1]).rem_euclid(GRID as i32) as u32;
         self.terrain_center = terrain_center;
         let terrain_origin = [terrain_center[0] - WORLD_SIZE * 0.5, terrain_center[1] - WORLD_SIZE * 0.5];
@@ -767,7 +769,7 @@ impl Renderer {
             });
             compute_pass.set_pipeline(&self.compute_pipeline);
             compute_pass.set_bind_group(0, &self.compute_bind_group, &[]);
-            compute_pass.dispatch_workgroups(GRID / 8, GRID / 8, 1);
+            compute_pass.dispatch_workgroups(MAP_GRID / 8, MAP_GRID / 8, 1);
         }
 
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
@@ -1106,8 +1108,8 @@ fn build_terrain_vertices() -> Vec<[f32; 2]> {
     let mut vertices = Vec::with_capacity((GRID * GRID) as usize);
     for z in 0..GRID {
         for x in 0..GRID {
-            let px = x as f32 / (GRID - 1) as f32 * WORLD_SIZE - WORLD_SIZE * 0.5;
-            let pz = z as f32 / (GRID - 1) as f32 * WORLD_SIZE - WORLD_SIZE * 0.5;
+            let px = x as f32 / (GRID - 1) as f32 * TERRAIN_RENDER_SIZE - TERRAIN_RENDER_SIZE * 0.5;
+            let pz = z as f32 / (GRID - 1) as f32 * TERRAIN_RENDER_SIZE - TERRAIN_RENDER_SIZE * 0.5;
             vertices.push([px, pz]);
         }
     }
@@ -1421,9 +1423,16 @@ fn terrain_base(p: vec2<f32>) -> f32 {
     let detail = value_noise(detail_rotated * 0.76 + vec2<f32>(29.4, 11.8) + seed_offset * 4.0);
     return (broad - 0.5) * 3.0 + (middle - 0.5) * 0.82 + (fine - 0.5) * 0.2 + (detail - 0.5) * 0.07;
 }
-fn surface_height(x: i32, y: i32) -> f32 {
-    let p = u.world.xy + vec2<f32>(f32(x), f32(y)) / 511.0 * 80.0 - vec2<f32>(40.0);
-    return terrain_base(p) + sample_height(x, y);
+fn deformation_at(p: vec2<f32>) -> f32 {
+    let map_uv = (p - (u.world.xy - vec2<f32>(40.0))) / 80.0;
+    if (any(map_uv < vec2<f32>(0.0)) || any(map_uv > vec2<f32>(1.0))) {
+        return 0.0;
+    }
+    let grid = vec2<i32>(round(map_uv * 511.0));
+    return sample_height(grid.x, grid.y);
+}
+fn surface_height(p: vec2<f32>) -> f32 {
+    return terrain_base(p) + deformation_at(p);
 }
 fn snow_fbm(p: vec2<f32>) -> f32 {
     var q = p * 1.18;
@@ -1453,16 +1462,14 @@ fn detail_normal(p: vec2<f32>, base: vec3<f32>, grain: f32) -> vec3<f32> {
 }
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
-    let grid = vec2<i32>(round((input.position + vec2<f32>(40.0)) / 80.0 * 511.0));
-    let x = clamp(grid.x, 0, 511);
-    let y = clamp(grid.y, 0, 511);
-    let h = sample_height(x, y);
-    let left = surface_height(x - 1, y);
-    let right = surface_height(x + 1, y);
-    let down = surface_height(x, y - 1);
-    let up = surface_height(x, y + 1);
-    let normal = normalize(vec3<f32>(left - right, 0.3137, down - up));
     let world_xz = input.position + u.world.xy;
+    let h = deformation_at(world_xz);
+    let step = TERRAIN_RENDER_SIZE / 639.0;
+    let left = surface_height(world_xz - vec2<f32>(step, 0.0));
+    let right = surface_height(world_xz + vec2<f32>(step, 0.0));
+    let down = surface_height(world_xz - vec2<f32>(0.0, step));
+    let up = surface_height(world_xz + vec2<f32>(0.0, step));
+    let normal = normalize(vec3<f32>(left - right, step * 0.9, down - up));
     let world = vec3<f32>(world_xz.x, -1.4 + terrain_base(world_xz) + h, world_xz.y);
     var output: VertexOutput;
     output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
@@ -1890,7 +1897,7 @@ mod shader_validation_tests {
             });
             let height_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Test Snow Height Map"),
-                size: (GRID * GRID * 4) as u64,
+                size: (MAP_GRID * MAP_GRID * 4) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
