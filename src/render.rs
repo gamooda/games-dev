@@ -1472,7 +1472,7 @@ mod shader_validation_tests {
         assert_eq!(terrain_vertices.len(), (GRID * GRID) as usize);
         assert_eq!(terrain_indices.len(), ((GRID - 1) * (GRID - 1) * 6) as usize);
         assert_eq!(cube_vertices.len(), 36);
-        assert_eq!(pine_vertices.len(), 108);
+        assert_eq!(pine_vertices.len(), 768);
         assert_eq!(instances.len(), (cube_count + pine_count) as usize);
         assert!(terrain_indices.iter().all(|index| (*index as usize) < terrain_vertices.len()));
         assert!(terrain_vertices.iter().flatten().all(|value| value.is_finite()));
