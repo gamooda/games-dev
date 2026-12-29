@@ -1,4 +1,33 @@
 use glam::{Vec2, Vec3};
+
+pub fn snow_surface_height(x: f32, z: f32) -> f32 {
+    let p = Vec2::new(x, z);
+    let broad = terrain_value_noise(p * 0.075);
+    let rotated = Vec2::new(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8);
+    let middle = terrain_value_noise(rotated * 0.19 + Vec2::new(13.7, 4.2));
+    let fine = terrain_value_noise(Vec2::new(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36) * 0.38 + Vec2::new(5.1, 17.3));
+    GROUND_Y + (broad - 0.5) * 2.8 + (middle - 0.5) * 0.72 + (fine - 0.5) * 0.18
+}
+
+fn terrain_hash(p: Vec2) -> f32 {
+    let mut q = Vec3::new(p.x * 0.1031, p.y * 0.1030, p.x * 0.0973).fract();
+    let dot = q.dot(Vec3::new(q.y + 33.33, q.z + 33.33, q.x + 33.33));
+    q += Vec3::splat(dot);
+    ((q.x + q.y) * q.z).fract()
+}
+
+fn terrain_value_noise(p: Vec2) -> f32 {
+    let cell = p.floor();
+    let local = p - cell;
+    let blend = local * local * local * (local * (local * 6.0 - Vec2::splat(15.0)) + Vec2::splat(10.0));
+    let a = terrain_hash(cell);
+    let b = terrain_hash(cell + Vec2::new(1.0, 0.0));
+    let c = terrain_hash(cell + Vec2::new(0.0, 1.0));
+    let d = terrain_hash(cell + Vec2::new(1.0, 1.0));
+    let lower = a + (b - a) * blend.x;
+    let upper = c + (d - c) * blend.x;
+    lower + (upper - lower) * blend.y
+}
 use std::collections::VecDeque;
 use winit::keyboard::KeyCode;
 
@@ -59,7 +88,7 @@ impl GameWorld {
     pub fn new() -> Self {
         Self {
             player: Player {
-                position: Vec3::new(0.0, GROUND_Y, 9.0),
+                position: Vec3::new(0.0, snow_surface_height(0.0, 9.0), 9.0),
                 velocity: Vec3::ZERO,
                 yaw: 0.0,
                 pitch: 0.0,
@@ -108,15 +137,8 @@ impl GameWorld {
         }
     }
 
-    fn blocked(x: f32, z: f32) -> bool {
-        let cabins = [
-            (-11.0, -10.0, 3.8, 3.0),
-            (13.0, -16.0, 4.0, 3.0),
-            (21.0, 8.0, 2.5, 2.5),
-        ];
-        cabins.iter().any(|(cx, cz, hx, hz)| {
-            (x - cx).abs() < hx + 0.32 && (z - cz).abs() < hz + 0.32
-        })
+    fn blocked(_x: f32, _z: f32) -> bool {
+        false
     }
 
     fn accelerate(velocity: &mut Vec3, wish_dir: Vec3, wish_speed: f32, accel: f32, dt: f32) {
@@ -223,8 +245,9 @@ impl GameWorld {
         }
         self.player.position.y += self.player.velocity.y * dt;
 
-        if self.player.position.y <= GROUND_Y {
-            self.player.position.y = GROUND_Y;
+        let ground_height = snow_surface_height(self.player.position.x, self.player.position.z);
+        if self.player.position.y <= ground_height {
+            self.player.position.y = ground_height;
             self.player.velocity.y = 0.0;
             self.player.grounded = true;
         } else {
@@ -242,7 +265,7 @@ impl GameWorld {
             let step_period = if sprint { 0.34 } else if crouch_down { 0.62 } else { 0.48 };
             if self.player.step_timer >= step_period {
                 self.player.step_timer -= step_period;
-                self.add_footprint(if sprint { 0.44 } else { 0.34 }, if sprint { 0.72 } else { 0.48 });
+                self.add_footprint(if sprint { 0.56 } else { 0.46 }, if sprint { 0.82 } else { 0.68 });
                 events.push(GameEvent::Footstep);
             }
         } else {
