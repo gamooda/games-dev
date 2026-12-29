@@ -1,3 +1,5 @@
+use glam::{Vec2, Vec3};
+
 pub fn snow_surface_height(x: f32, z: f32) -> f32 {
     snow_surface_height_seed(x, z, 0)
 }
