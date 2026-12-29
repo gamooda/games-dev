@@ -1798,6 +1798,22 @@ mod shader_validation_tests {
     }
 
     #[test]
+    fn snowflake_positions_are_world_anchored() {
+        let first = snowflake_cell_position(-17, 42, 92317, 31.5);
+        let second = snowflake_cell_position(-17, 42, 92317, 31.5);
+        assert_eq!(first, second);
+        assert!(first.0[0].is_finite() && first.0[1].is_finite());
+    }
+
+    #[test]
+    fn snowflake_cycles_generate_repeatable_landings() {
+        let before = snowflake_cell_position(8, -12, 12873, 0.0);
+        let after = snowflake_cell_position(8, -12, 12873, 120.0);
+        assert!(after.2 > before.2);
+        assert_eq!(before.0, snowflake_cell_position(8, -12, 12873, 0.0).0);
+    }
+
+    #[test]
     fn generated_meshes_have_valid_vertex_data_and_indices() {
         let terrain_vertices = build_terrain_vertices();
         let terrain_indices = build_terrain_indices();
@@ -1893,6 +1909,10 @@ mod shader_validation_tests {
                     world_size: WORLD_SIZE,
                     decay: 0.9996,
                     padding: 0.0,
+                    origin: [-40.0, -40.0],
+                    ring: [0, 0],
+                    shift: [0, 0],
+                    padding2: [0, 0],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
