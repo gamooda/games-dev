@@ -733,6 +733,7 @@ impl Renderer {
             settings,
             flashlight: world.player.flashlight,
             position: world.player.position,
+            time_of_day: time,
         };
         let output = self.egui_context.run(raw_input, |ctx| draw_ui(ctx, &mut ui_state));
         self.egui_state
@@ -912,6 +913,8 @@ fn draw_ui(ctx: &egui::Context, state: &mut UiState<'_>) {
                         ui.label(egui::RichText::new("FROSTFALL").strong().color(Color32::from_rgb(240, 244, 247)));
                         ui.label(if state.flashlight { "ФОНАРИК: ВКЛ" } else { "ФОНАРИК: ВЫКЛ" });
                         ui.label(format!("ПОЗИЦИЯ: {:.1} / {:.1}", state.position.x, state.position.z));
+                        let minute = ((state.time_of_day / 600.0 * 1440.0 + 720.0) as u32) % 1440;
+                        ui.label(format!("ВРЕМЯ: {:02}:{:02}  •  КОЛЁСИКО", minute / 60, minute % 60));
                         let minute = ((state.time_of_day / 600.0 * 1440.0 + 720.0) as u32) % 1440;
                         ui.label(format!("ВРЕМЯ: {:02}:{:02}  •  КОЛЁСИКО", minute / 60, minute % 60));
                     });
