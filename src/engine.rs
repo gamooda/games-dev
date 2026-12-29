@@ -5,8 +5,30 @@ pub fn snow_surface_height(x: f32, z: f32) -> f32 {
     let broad = terrain_value_noise(p * 0.075);
     let rotated = Vec2::new(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8);
     let middle = terrain_value_noise(rotated * 0.19 + Vec2::new(13.7, 4.2));
-    let fine = terrain_value_noise(Vec2::new(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36) * 0.38 + Vec2::new(5.1, 17.3));
-    GROUND_Y + (broad - 0.5) * 2.8 + (middle - 0.5) * 0.72 + (fine - 0.5) * 0.18
+    let fine_rotated = Vec2::new(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36);
+    let fine = terrain_value_noise(fine_rotated * 0.38 + Vec2::new(5.1, 17.3));
+    let detail_rotated = Vec2::new(p.x * 0.6 + p.y * 0.8, -p.x * 0.8 + p.y * 0.6);
+    let detail = terrain_value_noise(detail_rotated * 0.76 + Vec2::new(29.4, 11.8));
+    GROUND_Y + (broad - 0.5) * 3.0 + (middle - 0.5) * 0.82 + (fine - 0.5) * 0.2 + (detail - 0.5) * 0.07
+}
+
+pub fn snow_collision_height(x: f32, z: f32) -> f32 {
+    let radius = 0.22;
+    let diagonal = radius * 0.70710677;
+    [
+        (0.0, 0.0),
+        (radius, 0.0),
+        (-radius, 0.0),
+        (0.0, radius),
+        (0.0, -radius),
+        (diagonal, diagonal),
+        (-diagonal, diagonal),
+        (diagonal, -diagonal),
+        (-diagonal, -diagonal),
+    ]
+    .into_iter()
+    .map(|(dx, dz)| snow_surface_height(x + dx, z + dz))
+    .fold(f32::NEG_INFINITY, f32::max)
 }
 
 fn terrain_hash(p: Vec2) -> f32 {
@@ -28,13 +50,42 @@ fn terrain_value_noise(p: Vec2) -> f32 {
     let upper = c + (d - c) * blend.x;
     lower + (upper - lower) * blend.y
 }
+
 use std::collections::VecDeque;
 use winit::keyboard::KeyCode;
 
 pub const GROUND_Y: f32 = -1.4;
 pub const WORLD_SIZE: f32 = 80.0;
 
-#[derive(Clone, Copy)]
+#[cfg(test)]
+mod terrain_tests {
+    use super::*;
+
+    #[test]
+    fn terrain_collision_is_finite_and_supports_the_player_footprint() {
+        for x in -35..35 {
+            for z in -35..35 {
+                let px = x as f32 * 0.7;
+                let pz = z as f32 * 0.7;
+                let center = snow_surface_height(px, pz);
+                let support = snow_collision_height(px, pz);
+                assert!(center.is_finite());
+                assert!(support.is_finite());
+                assert!(support + 0.0001 >= center);
+                assert!(support - center < 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn terrain_height_is_deterministic() {
+        let first = snow_surface_height(12.375, -8.625);
+        let second = snow_surface_height(12.375, -8.625);
+        assert_eq!(first, second);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub struct Footprint {
     pub position: Vec2,
     pub radius: f32,
@@ -88,7 +139,7 @@ impl GameWorld {
     pub fn new() -> Self {
         Self {
             player: Player {
-                position: Vec3::new(0.0, snow_surface_height(0.0, 9.0), 9.0),
+                position: Vec3::new(0.0, snow_collision_height(0.0, 9.0), 9.0),
                 velocity: Vec3::ZERO,
                 yaw: 0.0,
                 pitch: 0.0,
@@ -228,8 +279,6 @@ impl GameWorld {
         }
         self.player.jump_was_down = jump_down;
 
-        self.player.velocity.y -= (600.0 / 64.0) * dt;
-
         let old_position = self.player.position;
         let next_x = old_position.x + self.player.velocity.x * dt;
         if !Self::blocked(next_x, old_position.z) {
@@ -243,15 +292,18 @@ impl GameWorld {
         } else {
             self.player.velocity.z = 0.0;
         }
-        self.player.position.y += self.player.velocity.y * dt;
-
-        let ground_height = snow_surface_height(self.player.position.x, self.player.position.z);
-        if self.player.position.y <= ground_height {
+        let ground_height = snow_collision_height(self.player.position.x, self.player.position.z);
+        if self.player.grounded {
             self.player.position.y = ground_height;
             self.player.velocity.y = 0.0;
-            self.player.grounded = true;
         } else {
-            self.player.grounded = false;
+            self.player.velocity.y -= (600.0 / 64.0) * dt;
+            self.player.position.y += self.player.velocity.y * dt;
+            if self.player.position.y <= ground_height {
+                self.player.position.y = ground_height;
+                self.player.velocity.y = 0.0;
+                self.player.grounded = true;
+            }
         }
 
         if !was_grounded && self.player.grounded {
