@@ -185,7 +185,7 @@ fn snowflake_landing_position(cell_x: i64, cell_z: i64, seed: u32, time: f32) ->
     [x * 1.25 + jitter_x + wind_x, z * 1.25 + jitter_z + wind_z]
 }
 
-fn snowflake_cell_position(cell_x: i64, cell_z: i64, seed: u32, time: f32) -> ([f32; 2], f32, i64) {
+pub(super) fn snowflake_cell_position(cell_x: i64, cell_z: i64, seed: u32, time: f32) -> ([f32; 2], f32, i64) {
     let seed_value = (seed & 0xffff) as f32 * 0.001;
     let x = cell_x as f32;
     let z = cell_z as f32;

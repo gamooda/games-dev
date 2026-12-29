@@ -32,6 +32,12 @@ mod shader_validation_tests {
         for path in files {
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("Не удалось прочитать {:?}: {}", path, error));
+            let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            let source = match file_name {
+                "sky.wgsl" => format!("{}\n{}", include_str!("shaders/lighting.wgsl"), source),
+                "snow_surface.wgsl" => format!("{}\n{}", source, include_str!("shaders/post_processing.wgsl")),
+                _ => source,
+            };
             naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|error| panic!("{}: {}", path.display(), error.emit_to_string(&source)));
         }
