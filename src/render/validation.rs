@@ -1,3 +1,5 @@
+use super::*;
+
 #[cfg(test)]
 mod shader_validation_tests {
     use super::*;
