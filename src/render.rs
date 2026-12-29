@@ -1815,6 +1815,24 @@ mod shader_validation_tests {
             ensure_shader_compiled(&object_shader, "Тестовый шейдер объектов").await.unwrap();
             ensure_shader_compiled(&snow_shader, "Тестовый шейдер частиц").await.unwrap();
 
+            let compute_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Test Compute Pipeline Layout"),
+                bind_group_layouts: &[&compute_layout],
+                push_constant_ranges: &[],
+            });
+            let _compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("Test Snow Compute Pipeline"),
+                layout: Some(&compute_pipeline_layout),
+                module: &compute_shader,
+                entry_point: "main",
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            let scene_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Test Scene Pipeline Layout"),
+                bind_group_layouts: &[&scene_layout],
+                push_constant_ranges: &[],
+            });
             let _sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("Test Atmospheric Sky Pipeline"),
                 layout: Some(&scene_pipeline_layout),
@@ -1844,24 +1862,7 @@ mod shader_validation_tests {
                 multiview: None,
                 cache: None,
             });
-            let compute_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Test Compute Pipeline Layout"),
-                bind_group_layouts: &[&compute_layout],
-                push_constant_ranges: &[],
-            });
-            let _compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Test Snow Compute Pipeline"),
-                layout: Some(&compute_pipeline_layout),
-                module: &compute_shader,
-                entry_point: "main",
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            let scene_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Test Scene Pipeline Layout"),
-                bind_group_layouts: &[&scene_layout],
-                push_constant_ranges: &[],
-            });
+
             let terrain_layout = wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<[f32; 2]>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
