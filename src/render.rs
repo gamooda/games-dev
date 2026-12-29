@@ -10,7 +10,7 @@ use wgpu::util::DeviceExt;
 use winit::event::WindowEvent;
 use winit::window::Window;
 
-const GRID: u32 = 256;
+const GRID: u32 = 512;
 const STAMP_COUNT: usize = 16;
 
 #[repr(C)]
@@ -84,6 +84,7 @@ pub struct Renderer {
     pine_instance_count: u32,
     snow_pipeline: wgpu::RenderPipeline,
     start_time: Instant,
+    last_footprints: Vec<Footprint>,
 }
 
 impl Renderer {
@@ -517,6 +518,7 @@ impl Renderer {
             pine_instance_count,
             snow_pipeline,
             start_time: Instant::now(),
+            last_footprints: Vec::new(),
         })
     }
 
@@ -594,12 +596,14 @@ impl Renderer {
         };
         self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 
+        let current_footprints = world.footprints().collect::<Vec<_>>();
+        let new_footprints = newly_added_footprints(&self.last_footprints, &current_footprints);
         let mut stamps = [StampGpu::zeroed(); STAMP_COUNT];
-        let mut stamp_count = 0u32;
-        for (index, footprint) in world.footprints().enumerate().take(STAMP_COUNT) {
+        for (index, footprint) in new_footprints.iter().copied().take(STAMP_COUNT).enumerate() {
             stamps[index] = to_gpu_stamp(footprint);
-            stamp_count += 1;
         }
+        let stamp_count = new_footprints.len().min(STAMP_COUNT) as u32;
+        self.last_footprints = current_footprints;
         self.queue.write_buffer(&self.stamp_buffer, 0, bytemuck::cast_slice(&stamps));
         let compute_uniform = ComputeUniform {
             count: stamp_count,
@@ -913,6 +917,15 @@ async fn ensure_shader_compiled(shader: &wgpu::ShaderModule, label: &str) -> Res
     }
 }
 
+fn newly_added_footprints(previous: &[Footprint], current: &[Footprint]) -> Vec<Footprint> {
+    let overlap_limit = previous.len().min(current.len());
+    let overlap = (0..=overlap_limit)
+        .rev()
+        .find(|count| previous[previous.len() - count..] == current[..*count])
+        .unwrap_or(0);
+    current[overlap..].to_vec()
+}
+
 fn to_gpu_stamp(stamp: Footprint) -> StampGpu {
     StampGpu {
         position: [stamp.position.x, stamp.position.y],
@@ -1051,11 +1064,11 @@ struct Controls {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= 256u || id.y >= 256u) {
+    if (id.x >= 512u || id.y >= 512u) {
         return;
     }
-    let index = id.y * 256u + id.x;
-    let uv = vec2<f32>(f32(id.x), f32(id.y)) / 255.0;
+    let index = id.y * 512u + id.x;
+    let uv = vec2<f32>(f32(id.x), f32(id.y)) / 511.0;
     let world = (uv - vec2<f32>(0.5)) * controls.world_size;
     var height = heights[index] * controls.decay;
     for (var i = 0u; i < controls.count; i = i + 1u) {
@@ -1092,7 +1105,7 @@ struct VertexOutput {
     @location(3) edge_slope: f32,
 }
 fn sample_height(x: i32, y: i32) -> f32 {
-    return heights[u32(clamp(y, 0, 255) * 256 + clamp(x, 0, 255))];
+    return heights[u32(clamp(y, 0, 511) * 512 + clamp(x, 0, 511))];
 }
 fn hash21(p: vec2<f32>) -> f32 {
     var q = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
@@ -1117,7 +1130,7 @@ fn terrain_base(p: vec2<f32>) -> f32 {
     return (broad - 0.5) * 2.8 + (middle - 0.5) * 0.72 + (fine - 0.5) * 0.18;
 }
 fn surface_height(x: i32, y: i32) -> f32 {
-    let p = vec2<f32>(f32(x), f32(y)) / 255.0 * 80.0 - vec2<f32>(40.0);
+    let p = vec2<f32>(f32(x), f32(y)) / 511.0 * 80.0 - vec2<f32>(40.0);
     return terrain_base(p) + sample_height(x, y);
 }
 fn snow_fbm(p: vec2<f32>) -> f32 {
@@ -1144,19 +1157,19 @@ fn detail_normal(p: vec2<f32>, base: vec3<f32>, grain: f32) -> vec3<f32> {
     let grain_z = snow_grain(p + vec2<f32>(0.0, delta));
     let slope_x = (grain_x - grain) / delta;
     let slope_z = (grain_z - grain) / delta;
-    return normalize(base + vec3<f32>(-slope_x, 0.0, -slope_z) * 0.012);
+    return normalize(base + vec3<f32>(-slope_x, 0.0, -slope_z) * 0.042);
 }
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
-    let grid = vec2<i32>(round((input.position + vec2<f32>(40.0)) / 80.0 * 255.0));
-    let x = clamp(grid.x, 0, 255);
-    let y = clamp(grid.y, 0, 255);
+    let grid = vec2<i32>(round((input.position + vec2<f32>(40.0)) / 80.0 * 511.0));
+    let x = clamp(grid.x, 0, 511);
+    let y = clamp(grid.y, 0, 511);
     let h = sample_height(x, y);
     let left = surface_height(x - 1, y);
     let right = surface_height(x + 1, y);
     let down = surface_height(x, y - 1);
     let up = surface_height(x, y + 1);
-    let normal = normalize(vec3<f32>(left - right, 0.62745, down - up));
+    let normal = normalize(vec3<f32>(left - right, 0.3137, down - up));
     let world = vec3<f32>(input.position.x, -1.4 + terrain_base(input.position) + h, input.position.y);
     var output: VertexOutput;
     output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
@@ -1176,22 +1189,22 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let diffuse = max(dot(normal, sun), 0.0);
     let view_distance = distance(input.world_position, u.camera.xyz);
     let depth = max(-input.terrain_height, 0.0);
-    let cavity = smoothstep(0.012, 0.31, depth);
+    let cavity = smoothstep(0.006, 0.22, depth);
     let lifted_rim = smoothstep(0.008, 0.12, max(input.terrain_height, 0.0));
     let edge_occlusion = smoothstep(0.018, 0.14, input.edge_slope) * (1.0 - cavity);
     let ao = clamp(1.0 - cavity * 0.48 - edge_occlusion * 0.18 - lifted_rim * 0.08, 0.32, 1.0);
     let grain_variation = 0.94 + (grain - 0.5) * 0.17;
     let snow_color = vec3<f32>(0.83, 0.89, 0.96) * grain_variation;
-    let cold_shadow = vec3<f32>(0.39, 0.53, 0.72);
+    let cold_shadow = vec3<f32>(0.34, 0.47, 0.66);
     let cavity_color = mix(snow_color, cold_shadow, cavity * 0.62);
     let subsurface_fill = vec3<f32>(0.48, 0.63, 0.82) * cavity * (0.045 + max(dot(-normal, sun), 0.0) * 0.055);
     var lit = cavity_color * (0.48 + diffuse * 0.62) * ao + subsurface_fill;
     let reflected = reflect(-sun, normal);
     let grazing = pow(1.0 - max(dot(normal, sun), 0.0), 16.0);
     let sparkle_cell = hash21(floor(p * 74.0));
-    let sparkle_mask = smoothstep(0.9986, 0.9998, sparkle_cell) * grazing;
+    let sparkle_mask = smoothstep(0.9992, 0.99995, sparkle_cell) * grazing;
     let sparkle_angle = pow(max(dot(reflected, view_direction), 0.0), 128.0);
-    lit += vec3<f32>(0.78, 0.88, 1.0) * sparkle_mask * sparkle_angle * 0.85;
+    lit += vec3<f32>(0.78, 0.88, 1.0) * sparkle_mask * sparkle_angle * 0.32;
     if (u.params.y > 0.5) {
         let to_pixel = normalize(input.world_position - u.camera.xyz);
         let cone = dot(to_pixel, normalize(u.forward.xyz));
