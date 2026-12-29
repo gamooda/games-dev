@@ -18,8 +18,6 @@ mod validation;
 
 pub use ui::{MenuAction, MenuModel, MenuScreen};
 use snow::{newly_added_footprints, to_gpu_stamp, ComputeUniform, SnowGpu, SnowState, StampGpu, MAP_GRID, SNOW_PARTICLE_COUNT, STAMP_COUNT};
-#[cfg(test)]
-use snow::snowflake_cell_position;
 use ui::{draw_ui, UiState};
 use world::{build_cube, build_instances, build_pine, build_terrain_indices, build_terrain_vertices, Instance, MeshVertex, GRID, TERRAIN_RENDER_SIZE};
 

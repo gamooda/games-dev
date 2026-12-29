@@ -5,7 +5,7 @@ mod shader_validation_tests {
     use super::*;
     use std::sync::Mutex;
     use wgpu::util::DeviceExt;
-    use super::super::snow::snowflake_cell_position;
+    use super::super::snow::{snowflake_cell_position, snowflake_landing_position};
 
     fn parse_shader(source: &str) -> naga::Module {
         let module = naga::front::wgsl::parse_str(source)
