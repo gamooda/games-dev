@@ -1220,23 +1220,33 @@ struct Uniforms {
     forward: vec4<f32>,
     params: vec4<f32>,
     sky: vec4<f32>,
+    world: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
-fn hash21(p: vec2<f32>) -> f32 {
-    var q = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
+fn hash33(p: vec3<f32>) -> f32 {
+    var q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
     q += vec3<f32>(dot(q, q.yzx + vec3<f32>(33.33)));
     return fract((q.x + q.y) * q.z);
 }
-fn noise2(p: vec2<f32>) -> f32 {
+fn noise3(p: vec3<f32>) -> f32 {
     let cell = floor(p);
     let local = fract(p);
-    let blend = local * local * (vec2<f32>(3.0) - 2.0 * local);
-    let a = hash21(cell);
-    let b = hash21(cell + vec2<f32>(1.0, 0.0));
-    let c = hash21(cell + vec2<f32>(0.0, 1.0));
-    let d = hash21(cell + vec2<f32>(1.0, 1.0));
-    return mix(mix(a, b, blend.x), mix(c, d, blend.x), blend.y);
+    let blend = local * local * (vec3<f32>(3.0) - 2.0 * local);
+    let x00 = mix(hash33(cell), hash33(cell + vec3<f32>(1.0, 0.0, 0.0)), blend.x);
+    let x10 = mix(hash33(cell + vec3<f32>(0.0, 1.0, 0.0)), hash33(cell + vec3<f32>(1.0, 1.0, 0.0)), blend.x);
+    let x01 = mix(hash33(cell + vec3<f32>(0.0, 0.0, 1.0)), hash33(cell + vec3<f32>(1.0, 0.0, 1.0)), blend.x);
+    let x11 = mix(hash33(cell + vec3<f32>(0.0, 1.0, 1.0)), hash33(cell + vec3<f32>(1.0, 1.0, 1.0)), blend.x);
+    return mix(mix(x00, x10, blend.y), mix(x01, x11, blend.y), blend.z);
+}
+fn cloud_fbm(p: vec3<f32>) -> f32 {
+    var q = p;
+    var value = noise3(q) * 0.56;
+    q = vec3<f32>(q.x * 0.8 - q.z * 0.6, q.y, q.x * 0.6 + q.z * 0.8) * 2.02 + vec3<f32>(17.1, 9.2, 4.8);
+    value += noise3(q) * 0.28;
+    q = vec3<f32>(q.x * 0.36 + q.z * 0.93, q.y, -q.x * 0.93 + q.z * 0.36) * 2.01 + vec3<f32>(11.7, 23.4, 8.3);
+    value += noise3(q) * 0.16;
+    return value;
 }
 fn sun_direction(time: f32) -> vec3<f32> {
     let phase = fract(time / 600.0 + 0.25);
@@ -1285,18 +1295,22 @@ fn fs_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
     let moon_disc = smoothstep(0.99994, 0.99999, moon_alignment) * night;
     let moon_halo = pow(moon_alignment, 42.0) * 0.20 * night;
     sky_color += vec3<f32>(0.57, 0.71, 0.94) * (moon_disc * 1.65 + moon_halo);
-    let sphere_uv = vec2<f32>(atan2(direction.z, direction.x), asin(clamp(direction.y, -1.0, 1.0)));
-    let star_cell = floor(sphere_uv * vec2<f32>(390.0, 210.0));
-    let star_seed = hash21(star_cell);
-    let star_shape = smoothstep(0.9975, 0.99975, star_seed);
-    let star_twinkle = 0.68 + 0.32 * sin(u.params.z * 1.7 + star_seed * 91.0);
+    let seed = u.params.w;
+    let star_cell = floor(direction * 430.0);
+    let star_seed = hash33(star_cell + vec3<f32>(seed, seed * 0.73, seed * 1.31));
+    let star_shape = smoothstep(0.997, 0.9998, star_seed);
+    let star_twinkle = 0.72 + 0.28 * sin(u.params.z * 1.7 + star_seed * 91.0);
     let stars = star_shape * star_twinkle * night * smoothstep(0.0, 0.18, direction.y);
-    sky_color += vec3<f32>(0.68, 0.79, 1.0) * stars * 1.35;
-    let cloud_uv = vec2<f32>(sphere_uv.x * 4.8 + u.params.z * 0.0012, sphere_uv.y * 13.0);
-    let cloud_broad = noise2(cloud_uv);
-    let cloud_detail = noise2(cloud_uv * 2.7 + vec2<f32>(7.3, 3.1));
-    let cloud_density = smoothstep(0.53, 0.77, cloud_broad * 0.72 + cloud_detail * 0.28);
-    let cloud_presence = cloud_density * smoothstep(-0.04, 0.22, direction.y) * 0.42;
+    sky_color += vec3<f32>(0.68, 0.79, 1.0) * stars * 1.45;
+    let cloud_flow = vec3<f32>(u.params.z * 0.003, u.params.z * 0.0007, -u.params.z * 0.0018);
+    let cloud_domain = direction * vec3<f32>(4.8, 8.5, 4.8) + cloud_flow + vec3<f32>(seed * 0.11, seed * 0.07, seed * 0.17);
+    let warp = vec3<f32>(
+        noise3(cloud_domain * 0.65 + vec3<f32>(4.1, 9.2, 2.7)),
+        noise3(cloud_domain * 0.65 + vec3<f32>(17.3, 1.4, 8.8)),
+        noise3(cloud_domain * 0.65 + vec3<f32>(7.6, 19.1, 3.2))
+    ) - vec3<f32>(0.5);
+    let cloud_density = smoothstep(0.50, 0.71, cloud_fbm(cloud_domain + warp * 1.9));
+    let cloud_presence = cloud_density * smoothstep(-0.10, 0.18, direction.y) * 0.56;
     let cloud_day = vec3<f32>(0.91, 0.95, 0.98);
     let cloud_night = vec3<f32>(0.08, 0.12, 0.20);
     sky_color = mix(sky_color, mix(cloud_night, cloud_day, daylight), cloud_presence);
@@ -1315,6 +1329,10 @@ struct Controls {
     world_size: f32,
     decay: f32,
     padding: f32,
+    origin: vec2<f32>,
+    ring: vec2<u32>,
+    shift: vec2<i32>,
+    padding2: vec2<u32>,
 }
 @group(0) @binding(0) var<storage, read_write> heights: array<f32>;
 @group(0) @binding(1) var<storage, read> stamps: array<Stamp>;
@@ -1325,10 +1343,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= 512u || id.y >= 512u) {
         return;
     }
-    let index = id.y * 512u + id.x;
+    let physical_x = (id.x + controls.ring.x) % 512u;
+    let physical_y = (id.y + controls.ring.y) % 512u;
+    let index = physical_y * 512u + physical_x;
     let uv = vec2<f32>(f32(id.x), f32(id.y)) / 511.0;
-    let world = (uv - vec2<f32>(0.5)) * controls.world_size;
-    var height = heights[index] * controls.decay;
+    let world = controls.origin + uv * controls.world_size;
+    let fresh_x = (controls.shift.x > 0 && id.x >= 512u - u32(controls.shift.x)) || (controls.shift.x < 0 && id.x < u32(-controls.shift.x));
+    let fresh_y = (controls.shift.y > 0 && id.y >= 512u - u32(controls.shift.y)) || (controls.shift.y < 0 && id.y < u32(-controls.shift.y));
+    var height = select(heights[index] * controls.decay, 0.0, fresh_x || fresh_y);
     for (var i = 0u; i < controls.count; i = i + 1u) {
         let stamp = stamps[i];
         let distance = distance(world, stamp.position);
@@ -1349,6 +1371,8 @@ struct Uniforms {
     camera: vec4<f32>,
     forward: vec4<f32>,
     params: vec4<f32>,
+    sky: vec4<f32>,
+    world: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> heights: array<f32>;
@@ -1362,8 +1386,13 @@ struct VertexOutput {
     @location(2) terrain_height: f32,
     @location(3) edge_slope: f32,
 }
+fn ring_index(x: i32, y: i32) -> u32 {
+    let px = (u32(clamp(x, 0, 511)) + u32(u.world.z)) % 512u;
+    let py = (u32(clamp(y, 0, 511)) + u32(u.world.w)) % 512u;
+    return py * 512u + px;
+}
 fn sample_height(x: i32, y: i32) -> f32 {
-    return heights[u32(clamp(y, 0, 511) * 512 + clamp(x, 0, 511))];
+    return heights[ring_index(x, y)];
 }
 fn hash21(p: vec2<f32>) -> f32 {
     var q = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
@@ -1381,17 +1410,18 @@ fn value_noise(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, blend.x), mix(c, d, blend.x), blend.y);
 }
 fn terrain_base(p: vec2<f32>) -> f32 {
-    let broad = value_noise(p * 0.075);
+    let seed_offset = vec2<f32>(u.params.w, u.params.w * 0.731 + 17.0);
+    let broad = value_noise(p * 0.075 + seed_offset);
     let rotated = vec2<f32>(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8);
-    let middle = value_noise(rotated * 0.19 + vec2<f32>(13.7, 4.2));
+    let middle = value_noise(rotated * 0.19 + vec2<f32>(13.7, 4.2) + seed_offset * 2.0);
     let fine_rotated = vec2<f32>(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36);
-    let fine = value_noise(fine_rotated * 0.38 + vec2<f32>(5.1, 17.3));
+    let fine = value_noise(fine_rotated * 0.38 + vec2<f32>(5.1, 17.3) + seed_offset * 3.0);
     let detail_rotated = vec2<f32>(p.x * 0.6 + p.y * 0.8, -p.x * 0.8 + p.y * 0.6);
-    let detail = value_noise(detail_rotated * 0.76 + vec2<f32>(29.4, 11.8));
+    let detail = value_noise(detail_rotated * 0.76 + vec2<f32>(29.4, 11.8) + seed_offset * 4.0);
     return (broad - 0.5) * 3.0 + (middle - 0.5) * 0.82 + (fine - 0.5) * 0.2 + (detail - 0.5) * 0.07;
 }
 fn surface_height(x: i32, y: i32) -> f32 {
-    let p = vec2<f32>(f32(x), f32(y)) / 511.0 * 80.0 - vec2<f32>(40.0);
+    let p = u.world.xy + vec2<f32>(f32(x), f32(y)) / 511.0 * 80.0 - vec2<f32>(40.0);
     return terrain_base(p) + sample_height(x, y);
 }
 fn snow_fbm(p: vec2<f32>) -> f32 {
@@ -1431,7 +1461,8 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     let down = surface_height(x, y - 1);
     let up = surface_height(x, y + 1);
     let normal = normalize(vec3<f32>(left - right, 0.3137, down - up));
-    let world = vec3<f32>(input.position.x, -1.4 + terrain_base(input.position) + h, input.position.y);
+    let world_xz = input.position + u.world.xy;
+    let world = vec3<f32>(world_xz.x, -1.4 + terrain_base(world_xz) + h, world_xz.y);
     var output: VertexOutput;
     output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
     output.world_position = world;
@@ -1473,13 +1504,13 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let glitter_seed = hash21(glitter_cell);
     let glitter_offset = vec2<f32>(hash21(glitter_cell + vec2<f32>(13.1, 4.7)), hash21(glitter_cell + vec2<f32>(5.3, 19.2)));
     let glitter_point = 1.0 - smoothstep(0.025, 0.12, length(glitter_local - glitter_offset));
-    let glitter_density = smoothstep(0.986, 0.9994, glitter_seed);
+    let glitter_density = smoothstep(0.945, 0.997, glitter_seed);
     let crystal_random = vec3<f32>(hash21(glitter_cell + vec2<f32>(17.0, 2.0)) - 0.5, hash21(glitter_cell + vec2<f32>(3.0, 29.0)) - 0.5, hash21(glitter_cell + vec2<f32>(37.0, 11.0)) - 0.5);
     let crystal_normal = normalize(normal + crystal_random * 0.20);
     let crystal_reflection = reflect(-sun, crystal_normal);
-    let angular_glint = pow(max(dot(crystal_reflection, view_direction), 0.0), 150.0);
+    let angular_glint = pow(max(dot(crystal_reflection, view_direction), 0.0), 88.0);
     let glint = glitter_point * glitter_density * angular_glint * daylight;
-    lit += vec3<f32>(0.88, 0.95, 1.0) * glint * 1.75;
+    lit += vec3<f32>(0.92, 0.97, 1.0) * glint * 4.2;
     if (u.params.y > 0.5) {
         let to_pixel = normalize(input.world_position - u.camera.xyz);
         let cone = dot(to_pixel, normalize(u.forward.xyz));
@@ -1498,6 +1529,8 @@ struct Uniforms {
     camera: vec4<f32>,
     forward: vec4<f32>,
     params: vec4<f32>,
+    sky: vec4<f32>,
+    world: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> heights: array<f32>;
@@ -1607,6 +1640,8 @@ struct Uniforms {
     camera: vec4<f32>,
     forward: vec4<f32>,
     params: vec4<f32>,
+    sky: vec4<f32>,
+    world: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> heights: array<f32>;
@@ -1615,12 +1650,42 @@ struct VertexOutput {
     @location(0) alpha: f32,
     @location(1) local_position: vec2<f32>,
 }
-fn hash(value: f32) -> f32 {
-    return fract(sin(value * 127.1 + 311.7) * 43758.5453);
+fn hash21(p: vec2<f32>) -> f32 {
+    var q = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q += vec3<f32>(dot(q, q.yzx + vec3<f32>(33.33)));
+    return fract((q.x + q.y) * q.z);
+}
+fn value_noise(p: vec2<f32>) -> f32 {
+    let cell = floor(p);
+    let local = fract(p);
+    let blend = local * local * local * (local * (local * 6.0 - vec2<f32>(15.0)) + vec2<f32>(10.0));
+    let a = hash21(cell);
+    let b = hash21(cell + vec2<f32>(1.0, 0.0));
+    let c = hash21(cell + vec2<f32>(0.0, 1.0));
+    let d = hash21(cell + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, blend.x), mix(c, d, blend.x), blend.y);
+}
+fn terrain_base(p: vec2<f32>) -> f32 {
+    let seed_offset = vec2<f32>(u.params.w, u.params.w * 0.731 + 17.0);
+    let broad = value_noise(p * 0.075 + seed_offset);
+    let rotated = vec2<f32>(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8);
+    let middle = value_noise(rotated * 0.19 + vec2<f32>(13.7, 4.2) + seed_offset * 2.0);
+    let fine_rotated = vec2<f32>(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36);
+    let fine = value_noise(fine_rotated * 0.38 + vec2<f32>(5.1, 17.3) + seed_offset * 3.0);
+    let detail_rotated = vec2<f32>(p.x * 0.6 + p.y * 0.8, -p.x * 0.8 + p.y * 0.6);
+    let detail = value_noise(detail_rotated * 0.76 + vec2<f32>(29.4, 11.8) + seed_offset * 4.0);
+    return (broad - 0.5) * 3.0 + (middle - 0.5) * 0.82 + (fine - 0.5) * 0.2 + (detail - 0.5) * 0.07;
+}
+fn ground_height(p: vec2<f32>) -> f32 {
+    let grid = clamp(round((p - (u.world.xy - vec2<f32>(40.0))) / 80.0 * 511.0), vec2<f32>(0.0), vec2<f32>(511.0));
+    let logical = vec2<u32>(grid);
+    let ring = vec2<u32>(u.world.zw);
+    let physical = (logical.y + ring.y) % 512u * 512u + (logical.x + ring.x) % 512u;
+    return -1.4 + terrain_base(p) + heights[physical];
 }
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
-    let particle = f32(vertex_index / 6u);
+    let particle = vertex_index / 6u;
     let corner_index = vertex_index % 6u;
     var corner = vec2<f32>(-1.0, -1.0);
     if (corner_index == 1u) {
@@ -1630,25 +1695,28 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     } else if (corner_index == 5u) {
         corner = vec2<f32>(-1.0, 1.0);
     }
-    let seed_a = hash(particle + 1.0);
-    let seed_b = hash(particle + 71.0);
-    let seed_c = hash(particle + 149.0);
-    let time = u.params.z;
-    let fall = fract(time * (0.045 + seed_c * 0.06) + seed_b);
-    let depth_scale = 0.62 + seed_a * 0.72;
-    var world = vec3<f32>(
-        u.camera.x + (seed_a - 0.5) * 27.0 + sin(time * 0.35 + seed_b * 9.0) * 0.42,
-        u.camera.y + 12.0 - fall * 21.0,
-        u.camera.z + (seed_b - 0.5) * 27.0
-    );
+    let camera_cell = floor(u.camera.xz / 2.0);
+    let cell = camera_cell + vec2<f32>(f32(particle % 32u) - 16.0, f32(particle / 32u) - 13.0);
+    let seed = hash21(cell + vec2<f32>(u.params.w * 0.17, -u.params.w * 0.13));
+    let jitter = vec2<f32>(
+        hash21(cell + vec2<f32>(17.3 + u.params.w, 4.1)),
+        hash21(cell + vec2<f32>(3.7, 29.1 + u.params.w))
+    ) * 1.8;
+    let speed = 0.025 + seed * 0.014;
+    let phase = u.params.z * speed + hash21(cell + vec2<f32>(71.0, 19.0));
+    let fall = fract(phase);
+    let wind = vec2<f32>(sin(u.params.z * 0.12 + seed * 9.0) * 0.45, cos(u.params.z * 0.09 + seed * 13.0) * 0.32);
+    let world_xz = cell * 2.0 + jitter + wind * fall;
+    let ground = ground_height(world_xz);
+    var world = vec3<f32>(world_xz.x, ground + (1.0 - fall) * 18.0, world_xz.y);
     let right = normalize(cross(u.forward.xyz, vec3<f32>(0.0, 1.0, 0.0)));
     let up = normalize(cross(right, u.forward.xyz));
-    let size = (0.010 + seed_c * 0.045) * depth_scale;
+    let size = (0.006 + seed * 0.022);
     world += right * corner.x * size;
     world += up * corner.y * size;
     var output: VertexOutput;
     output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
-    output.alpha = (0.24 + seed_a * 0.48) * (0.68 + depth_scale * 0.28);
+    output.alpha = (0.26 + seed * 0.42) * (0.72 + fall * 0.18);
     output.local_position = corner;
     return output;
 }
@@ -1660,8 +1728,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         1.0 - smoothstep(0.035, 0.19, abs(input.local_position.x)),
         1.0 - smoothstep(0.035, 0.19, abs(input.local_position.y))
     ) * (1.0 - smoothstep(0.55, 1.0, radius));
-    let flake = max(soft_disc * 0.78, arms * 0.42);
-    return vec4<f32>(0.9, 0.96, 1.0, input.alpha * flake);
+    let flake = max(soft_disc * 0.82, arms * 0.34);
+    return vec4<f32>(0.90, 0.96, 1.0, input.alpha * flake);
 }
 "#;
 
