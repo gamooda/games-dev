@@ -1,5 +1,5 @@
 use crate::diagnostics;
-use crate::engine::{Footprint, GameWorld, Settings, GROUND_Y, WORLD_SIZE};
+use crate::engine::{generate_world_identity, Footprint, GameWorld, Settings, WorldSave, GROUND_Y, WORLD_SIZE};
 use anyhow::{anyhow, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use egui::{Align2, Color32, Id, LayerId, Order, Stroke};
@@ -12,7 +12,7 @@ use winit::event::WindowEvent;
 use winit::window::Window;
 
 const GRID: u32 = 640;
-const MAP_GRID: u32 = 512;
+const MAP_GRID: u32 = 1024;
 const TERRAIN_RENDER_SIZE: f32 = 220.0;
 const STAMP_COUNT: usize = 32;
 const SNOW_PARTICLE_COUNT: u32 = 1600;
@@ -103,6 +103,7 @@ pub struct Renderer {
     snow_particle_cycles: HashMap<(i64, i64), i64>,
     snow_impact_queue: VecDeque<StampGpu>,
     snow_window_cell: Option<(i64, i64)>,
+    thumbnail_textures: HashMap<String, egui::TextureHandle>,
 }
 
 impl Renderer {
@@ -214,7 +215,7 @@ impl Renderer {
                 world_size: WORLD_SIZE,
                 decay: 0.9996,
                 padding: 0.0,
-                origin: [-40.0, -40.0],
+                origin: [-130.0, -130.0],
                 ring: [0, 0],
                 shift: [0, 0],
                 padding2: [0, 0],
@@ -583,6 +584,7 @@ impl Renderer {
             snow_particle_cycles: HashMap::new(),
             snow_impact_queue: VecDeque::with_capacity(256),
             snow_window_cell: None,
+            thumbnail_textures: HashMap::new(),
         })
     }
 
@@ -640,9 +642,7 @@ impl Renderer {
         window: &Window,
         world: &GameWorld,
         settings: &mut Settings,
-        paused: &mut bool,
-        settings_open: &mut bool,
-        exit_requested: &mut bool,
+        menu: &mut MenuModel,
     ) -> Result<()> {
         let camera = world.camera_position();
         let forward = world.forward();
@@ -664,7 +664,7 @@ impl Renderer {
             ((terrain_center[1] - self.terrain_center[1]) / TERRAIN_CELL_SIZE).round() as i32,
         ];
         self.ring_offset[0] = (self.ring_offset[0] as i32 + shift[0]).rem_euclid(MAP_GRID as i32) as u32;
-        self.ring_offset[1] = (self.ring_offset[1] as i32 + shift[1]).rem_euclid(GRID as i32) as u32;
+        self.ring_offset[1] = (self.ring_offset[1] as i32 + shift[1]).rem_euclid(MAP_GRID as i32) as u32;
         self.terrain_center = terrain_center;
         let terrain_origin = [terrain_center[0] - WORLD_SIZE * 0.5, terrain_center[1] - WORLD_SIZE * 0.5];
         let seed_value = (world.terrain_seed & 0xffff) as f32 * 0.001;
@@ -727,15 +727,35 @@ impl Renderer {
             bytemuck::bytes_of(&compute_uniform),
         );
 
+        for save in &menu.worlds {
+            let Some(path) = save.screenshot.as_ref() else {
+                continue;
+            };
+            if self.thumbnail_textures.contains_key(path) {
+                continue;
+            }
+            if let Ok(decoded) = image::open(path) {
+                let thumbnail = decoded.thumbnail(256, 144).to_rgba8();
+                let size = [thumbnail.width() as usize, thumbnail.height() as usize];
+                if size[0] > 0 && size[1] > 0 {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, thumbnail.as_raw());
+                    let texture = self.egui_context.load_texture(
+                        format!("world-preview-{path}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.thumbnail_textures.insert(path.clone(), texture);
+                }
+            }
+        }
         let raw_input = self.egui_state.take_egui_input(window);
         let mut ui_state = UiState {
-            paused,
-            settings_open,
-            exit_requested,
+            menu,
             settings,
             flashlight: world.player.flashlight,
             position: world.player.position,
             time_of_day: time,
+            thumbnails: &self.thumbnail_textures,
         };
         let output = self.egui_context.run(raw_input, |ctx| draw_ui(ctx, &mut ui_state));
         self.egui_state
@@ -856,14 +876,60 @@ impl Renderer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MenuScreen {
+    MainMenu,
+    WorldList,
+    CreateWorld,
+    RenameWorld,
+    MainSettings,
+    Pause,
+    PauseSettings,
+    InGame,
+    Snapshot,
+}
+
+pub enum MenuAction {
+    CreateWorld { name: String, code: String, seed: u32 },
+    LoadWorld(String),
+    RenameWorld { code: String, name: String },
+    SaveAndExit,
+    Quit,
+}
+
+pub struct MenuModel {
+    pub screen: MenuScreen,
+    pub action: Option<MenuAction>,
+    pub worlds: Vec<WorldSave>,
+    pub create_name: String,
+    pub create_code: String,
+    pub create_seed: u32,
+    pub selected_code: String,
+    pub rename_name: String,
+}
+
+impl MenuModel {
+    pub fn new(worlds: Vec<WorldSave>) -> Self {
+        Self {
+            screen: MenuScreen::MainMenu,
+            action: None,
+            worlds,
+            create_name: String::new(),
+            create_code: String::new(),
+            create_seed: 0,
+            selected_code: String::new(),
+            rename_name: String::new(),
+        }
+    }
+}
+
 struct UiState<'a> {
-    paused: &'a mut bool,
-    settings_open: &'a mut bool,
-    exit_requested: &'a mut bool,
+    menu: &'a mut MenuModel,
     settings: &'a mut Settings,
     flashlight: bool,
     position: Vec3,
     time_of_day: f32,
+    thumbnails: &'a HashMap<String, egui::TextureHandle>,
 }
 
 fn draw_ui(ctx: &egui::Context, state: &mut UiState<'_>) {
@@ -884,8 +950,12 @@ fn draw_ui(ctx: &egui::Context, state: &mut UiState<'_>) {
     style.visuals.override_text_color = Some(Color32::from_rgb(230, 234, 237));
     ctx.set_style(style);
 
+    let screen = state.menu.screen;
+    if screen == MenuScreen::Snapshot {
+        return;
+    }
     let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("hud")));
-    if !*state.paused {
+    if screen == MenuScreen::InGame {
         let center = ctx.screen_rect().center();
         painter.line_segment(
             [center - egui::vec2(7.0, 0.0), center - egui::vec2(2.0, 0.0)],
@@ -923,53 +993,262 @@ fn draw_ui(ctx: &egui::Context, state: &mut UiState<'_>) {
     }
 
     painter.rect_filled(ctx.screen_rect(), 0.0, Color32::from_rgba_unmultiplied(5, 8, 12, 224));
-    egui::Area::new(Id::new("pause_menu"))
-        .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ctx, |ui| {
-            egui::Frame::none()
-                .fill(Color32::from_rgba_unmultiplied(28, 32, 36, 246))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(105, 113, 119)))
-                .inner_margin(egui::Margin::same(20.0))
-                .rounding(egui::Rounding::same(0.0))
-                .show(ui, |ui| {
-                    ui.set_width(390.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new("FROSTFALL").size(27.0).strong().color(Color32::from_rgb(239, 243, 246)));
-                        ui.add_space(3.0);
-                        ui.label(egui::RichText::new(if *state.settings_open { "НАСТРОЙКИ" } else { "МЕНЮ ПАУЗЫ" }).size(13.0).color(Color32::from_rgb(174, 183, 190)));
-                        ui.add_space(18.0);
-                        if *state.settings_open {
-                            source_slider(ui, "ЧУВСТВИТЕЛЬНОСТЬ МЫШИ", &mut state.settings.sensitivity, 0.03..=0.35, 0.01, 2);
-                            source_slider(ui, "ГРОМКОСТЬ ЗВУКА", &mut state.settings.volume, 0.0..=1.0, 0.01, 2);
-                            source_slider(ui, "КАЧЕСТВО СНЕГА", &mut state.settings.snow_quality, 0.1..=1.0, 0.05, 2);
-                            source_slider(ui, "ДАЛЬНОСТЬ ПРОРИСОВКИ", &mut state.settings.render_distance, 35.0..=150.0, 1.0, 0);
-                            source_slider(ui, "ПОЛЕ ЗРЕНИЯ", &mut state.settings.fov, 65.0..=110.0, 1.0, 0);
-                            ui.add_space(12.0);
-                            if source_button(ui, "НАЗАД", [320.0, 38.0]).clicked() {
-                                *state.settings_open = false;
-                            }
-                        } else {
-                            if source_button(ui, "ПРОДОЛЖИТЬ ИГРУ", [320.0, 40.0]).clicked() {
-                                *state.paused = false;
-                            }
-                            if source_button(ui, "НАСТРОЙКИ", [320.0, 40.0]).clicked() {
-                                *state.settings_open = true;
-                            }
-                            if source_button(ui, "ВЫЙТИ ИЗ ИГРЫ", [320.0, 40.0]).clicked() {
-                                *state.exit_requested = true;
-                            }
-                        }
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("WASD — движение    Мышь — обзор").size(11.0).color(Color32::from_rgb(165, 174, 181)));
-                    });
-                    let rect = ui.min_rect().expand(1.0);
-                    let edge = ui.painter();
-                    edge.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, Color32::from_rgb(154, 161, 166)));
-                    edge.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(1.0, Color32::from_rgb(154, 161, 166)));
-                    edge.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, Color32::from_rgb(9, 12, 15)));
-                    edge.line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, Color32::from_rgb(9, 12, 15)));
+    match screen {
+        MenuScreen::MainMenu => {
+            egui::Area::new(Id::new("main_menu"))
+                .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(28, 32, 36, 248))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(105, 113, 119)))
+                        .inner_margin(egui::Margin::same(24.0))
+                        .rounding(egui::Rounding::same(0.0))
+                        .show(ui, |ui| {
+                            ui.set_width(420.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(egui::RichText::new("FROSTFALL").size(32.0).strong().color(Color32::from_rgb(242, 246, 249)));
+                                ui.label(egui::RichText::new("БЕСКОНЕЧНЫЙ СНЕЖНЫЙ МИР").size(12.0).color(Color32::from_rgb(166, 179, 188)));
+                                ui.add_space(24.0);
+                                if source_button(ui, "НОВАЯ ИГРА", [350.0, 44.0]).clicked() {
+                                    state.menu.screen = MenuScreen::WorldList;
+                                }
+                                if source_button(ui, "НАСТРОЙКИ", [350.0, 40.0]).clicked() {
+                                    state.menu.screen = MenuScreen::MainSettings;
+                                }
+                                if source_button(ui, "ВЫХОД", [350.0, 40.0]).clicked() {
+                                    state.menu.action = Some(MenuAction::Quit);
+                                }
+                                ui.add_space(5.0);
+                                ui.label(egui::RichText::new("FROSTFALL • PROCEDURAL WORLD").size(10.0).color(Color32::from_rgb(130, 143, 152)));
+                            });
+                        });
                 });
-        });
+        }
+        MenuScreen::WorldList => {
+            egui::Area::new(Id::new("world_list"))
+                .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(28, 32, 36, 248))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(105, 113, 119)))
+                        .inner_margin(egui::Margin::same(20.0))
+                        .rounding(egui::Rounding::same(0.0))
+                        .show(ui, |ui| {
+                            ui.set_width(700.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(egui::RichText::new("МИРЫ").size(25.0).strong());
+                                ui.label(egui::RichText::new("Выберите сохранённый мир или создайте новый").size(12.0).color(Color32::from_rgb(166, 179, 188)));
+                            });
+                            ui.add_space(14.0);
+                            if state.menu.worlds.is_empty() {
+                                ui.add_space(34.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(egui::RichText::new("СОХРАНЁННЫХ МИРОВ ПОКА НЕТ").color(Color32::from_rgb(153, 164, 172)));
+                                    ui.label("Создайте новый мир, чтобы начать исследование.");
+                                });
+                                ui.add_space(34.0);
+                            } else {
+                                egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
+                                    for save in state.menu.worlds.clone() {
+                                        egui::Frame::none()
+                                            .fill(Color32::from_rgb(37, 42, 47))
+                                            .stroke(Stroke::new(1.0, Color32::from_rgb(79, 87, 94)))
+                                            .inner_margin(egui::Margin::same(9.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let texture = save.screenshot.as_ref().and_then(|path| state.thumbnails.get(path));
+                                                    if let Some(texture) = texture {
+                                                        ui.add(egui::Image::new((texture.id(), egui::vec2(156.0, 88.0))));
+                                                    } else {
+                                                        let (rect, _) = ui.allocate_exact_size(egui::vec2(156.0, 88.0), egui::Sense::hover());
+                                                        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(57, 68, 78));
+                                                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "FROSTFALL", egui::FontId::proportional(12.0), Color32::from_rgb(178, 193, 204));
+                                                    }
+                                                    ui.vertical(|ui| {
+                                                        ui.label(egui::RichText::new(&save.name).size(17.0).strong());
+                                                        ui.label(egui::RichText::new(format!("КОД: {}", save.code)).size(11.0).color(Color32::from_rgb(162, 174, 183)));
+                                                        ui.label(egui::RichText::new(format!("СОЗДАН: {}", save.created_at)).size(10.0).color(Color32::from_rgb(132, 145, 154)));
+                                                        ui.horizontal(|ui| {
+                                                            if source_button(ui, "ИГРАТЬ", [96.0, 30.0]).clicked() {
+                                                                state.menu.action = Some(MenuAction::LoadWorld(save.code.clone()));
+                                                            }
+                                                            if source_button(ui, "ИЗМЕНИТЬ", [110.0, 30.0]).clicked() {
+                                                                state.menu.selected_code = save.code.clone();
+                                                                state.menu.rename_name = save.name.clone();
+                                                                state.menu.screen = MenuScreen::RenameWorld;
+                                                            }
+                                                            if source_button(ui, "КОПИРОВАТЬ КОД", [145.0, 30.0]).clicked() {
+                                                                let code = save.code.clone();
+                                                                ui.output_mut(|output| output.copied_text = code);
+                                                            }
+                                                        });
+                                                    });
+                                                });
+                                            });
+                                        ui.add_space(7.0);
+                                    }
+                                });
+                            }
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if source_button(ui, "СОЗДАТЬ", [220.0, 40.0]).clicked() {
+                                    let (code, seed) = generate_world_identity();
+                                    state.menu.create_name.clear();
+                                    state.menu.create_code = code;
+                                    state.menu.create_seed = seed;
+                                    state.menu.screen = MenuScreen::CreateWorld;
+                                }
+                                if source_button(ui, "НАЗАД", [150.0, 40.0]).clicked() {
+                                    state.menu.screen = MenuScreen::MainMenu;
+                                }
+                            });
+                        });
+                });
+        }
+        MenuScreen::CreateWorld => {
+            egui::Area::new(Id::new("create_world"))
+                .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(28, 32, 36, 248))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(105, 113, 119)))
+                        .inner_margin(egui::Margin::same(22.0))
+                        .rounding(egui::Rounding::same(0.0))
+                        .show(ui, |ui| {
+                            ui.set_width(430.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(egui::RichText::new("СОЗДАНИЕ МИРА").size(23.0).strong());
+                                ui.add_space(14.0);
+                                ui.label("НАЗВАНИЕ МИРА");
+                                ui.add(egui::TextEdit::singleline(&mut state.menu.create_name).desired_width(350.0).hint_text("Например, Северный предел"));
+                                ui.add_space(12.0);
+                                ui.label(egui::RichText::new("УНИКАЛЬНЫЙ КОД МИРА").size(11.0).strong().color(Color32::from_rgb(168, 181, 190)));
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(&state.menu.create_code).size(16.0).strong().monospace());
+                                    if source_button(ui, "КОПИРОВАТЬ", [120.0, 30.0]).clicked() {
+                                        let code = state.menu.create_code.clone();
+                                        ui.output_mut(|output| output.copied_text = code);
+                                    }
+                                });
+                                ui.label(egui::RichText::new("Код создаётся один раз и не меняется.").size(10.0).color(Color32::from_rgb(143, 155, 164)));
+                                ui.add_space(16.0);
+                                if source_button(ui, "СОЗДАТЬ МИР", [350.0, 42.0]).clicked() && !state.menu.create_name.trim().is_empty() {
+                                    state.menu.action = Some(MenuAction::CreateWorld {
+                                        name: state.menu.create_name.trim().to_string(),
+                                        code: state.menu.create_code.clone(),
+                                        seed: state.menu.create_seed,
+                                    });
+                                }
+                                if source_button(ui, "ОТМЕНА", [350.0, 36.0]).clicked() {
+                                    state.menu.screen = MenuScreen::WorldList;
+                                }
+                            });
+                        });
+                });
+        }
+        MenuScreen::RenameWorld => {
+            egui::Area::new(Id::new("rename_world"))
+                .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(28, 32, 36, 248))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(105, 113, 119)))
+                        .inner_margin(egui::Margin::same(22.0))
+                        .rounding(egui::Rounding::same(0.0))
+                        .show(ui, |ui| {
+                            ui.set_width(430.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(egui::RichText::new("ИЗМЕНИТЬ МИР").size(23.0).strong());
+                                ui.add_space(14.0);
+                                ui.label("НАЗВАНИЕ МИРА");
+                                ui.add(egui::TextEdit::singleline(&mut state.menu.rename_name).desired_width(350.0));
+                                ui.add_space(12.0);
+                                ui.label(egui::RichText::new("КОД МИРА — НЕИЗМЕНЯЕМЫЙ").size(11.0).color(Color32::from_rgb(168, 181, 190)));
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(&state.menu.selected_code).monospace());
+                                    if source_button(ui, "КОПИРОВАТЬ", [120.0, 30.0]).clicked() {
+                                        let code = state.menu.selected_code.clone();
+                                        ui.output_mut(|output| output.copied_text = code);
+                                    }
+                                });
+                                ui.add_space(16.0);
+                                if source_button(ui, "СОХРАНИТЬ НАЗВАНИЕ", [350.0, 40.0]).clicked() && !state.menu.rename_name.trim().is_empty() {
+                                    state.menu.action = Some(MenuAction::RenameWorld {
+                                        code: state.menu.selected_code.clone(),
+                                        name: state.menu.rename_name.trim().to_string(),
+                                    });
+                                }
+                                if source_button(ui, "ОТМЕНА", [350.0, 36.0]).clicked() {
+                                    state.menu.screen = MenuScreen::WorldList;
+                                }
+                            });
+                        });
+                });
+        }
+        MenuScreen::MainSettings | MenuScreen::PauseSettings => {
+            let from_pause = screen == MenuScreen::PauseSettings;
+            egui::Area::new(Id::new("settings_menu"))
+                .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(28, 32, 36, 248))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(105, 113, 119)))
+                        .inner_margin(egui::Margin::same(20.0))
+                        .rounding(egui::Rounding::same(0.0))
+                        .show(ui, |ui| {
+                            ui.set_width(390.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(egui::RichText::new("НАСТРОЙКИ").size(24.0).strong());
+                                ui.add_space(14.0);
+                                draw_settings_contents(ui, state.settings);
+                                ui.add_space(12.0);
+                                if source_button(ui, "НАЗАД", [320.0, 38.0]).clicked() {
+                                    state.menu.screen = if from_pause { MenuScreen::Pause } else { MenuScreen::MainMenu };
+                                }
+                            });
+                        });
+                });
+        }
+        MenuScreen::Pause => {
+            egui::Area::new(Id::new("pause_menu"))
+                .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(28, 32, 36, 246))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(105, 113, 119)))
+                        .inner_margin(egui::Margin::same(20.0))
+                        .rounding(egui::Rounding::same(0.0))
+                        .show(ui, |ui| {
+                            ui.set_width(390.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(egui::RichText::new("FROSTFALL").size(27.0).strong());
+                                ui.label(egui::RichText::new("МЕНЮ ПАУЗЫ").size(13.0).color(Color32::from_rgb(174, 183, 190)));
+                                ui.add_space(18.0);
+                                if source_button(ui, "ПРОДОЛЖИТЬ ИГРУ", [320.0, 40.0]).clicked() {
+                                    state.menu.screen = MenuScreen::InGame;
+                                }
+                                if source_button(ui, "НАСТРОЙКИ", [320.0, 40.0]).clicked() {
+                                    state.menu.screen = MenuScreen::PauseSettings;
+                                }
+                                if source_button(ui, "СОХРАНИТЬ И ВЫЙТИ", [320.0, 40.0]).clicked() {
+                                    state.menu.action = Some(MenuAction::SaveAndExit);
+                                }
+                                ui.add_space(8.0);
+                                ui.label(egui::RichText::new("WASD — движение    Мышь — обзор").size(11.0).color(Color32::from_rgb(165, 174, 181)));
+                            });
+                        });
+                });
+        }
+        MenuScreen::InGame | MenuScreen::Snapshot => {}
+    }
+}
+
+fn draw_settings_contents(ui: &mut egui::Ui, settings: &mut Settings) {
+    source_slider(ui, "ЧУВСТВИТЕЛЬНОСТЬ МЫШИ", &mut settings.sensitivity, 0.03..=0.35, 0.01, 2);
+    source_slider(ui, "ГРОМКОСТЬ ЗВУКА", &mut settings.volume, 0.0..=1.0, 0.01, 2);
+    source_slider(ui, "КАЧЕСТВО СНЕГА", &mut settings.snow_quality, 0.1..=1.0, 0.05, 2);
+    source_slider(ui, "ДАЛЬНОСТЬ ПРОРИСОВКИ", &mut settings.render_distance, 35.0..=150.0, 1.0, 0);
+    source_slider(ui, "ПОЛЕ ЗРЕНИЯ", &mut settings.fov, 65.0..=110.0, 1.0, 0);
 }
 
 fn source_button(ui: &mut egui::Ui, label: &str, size: [f32; 2]) -> egui::Response {
@@ -1256,11 +1535,13 @@ fn noise3(p: vec3<f32>) -> f32 {
 }
 fn cloud_fbm(p: vec3<f32>) -> f32 {
     var q = p;
-    var value = noise3(q) * 0.56;
-    q = vec3<f32>(q.x * 0.8 - q.z * 0.6, q.y, q.x * 0.6 + q.z * 0.8) * 2.02 + vec3<f32>(17.1, 9.2, 4.8);
-    value += noise3(q) * 0.28;
-    q = vec3<f32>(q.x * 0.36 + q.z * 0.93, q.y, -q.x * 0.93 + q.z * 0.36) * 2.01 + vec3<f32>(11.7, 23.4, 8.3);
+    var value = noise3(q) * 0.48;
+    q = vec3<f32>(q.x * 0.8 - q.z * 0.6, q.y, q.x * 0.6 + q.z * 0.8) * 2.01 + vec3<f32>(17.1, 9.2, 4.8);
+    value += noise3(q) * 0.27;
+    q = vec3<f32>(q.x * 0.36 + q.z * 0.93, q.y, -q.x * 0.93 + q.z * 0.36) * 2.02 + vec3<f32>(11.7, 23.4, 8.3);
     value += noise3(q) * 0.16;
+    q = vec3<f32>(q.x * 0.6 + q.z * 0.8, q.y, -q.x * 0.8 + q.z * 0.6) * 2.03 + vec3<f32>(31.4, 7.8, 14.2);
+    value += noise3(q) * 0.09;
     return value;
 }
 fn sun_direction(time: f32) -> vec3<f32> {
@@ -1317,15 +1598,16 @@ fn fs_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
     let star_twinkle = 0.72 + 0.28 * sin(u.params.z * 1.7 + star_seed * 91.0);
     let stars = star_shape * star_twinkle * night * smoothstep(0.0, 0.18, direction.y);
     sky_color += vec3<f32>(0.68, 0.79, 1.0) * stars * 1.45;
-    let cloud_flow = vec3<f32>(u.params.z * 0.003, u.params.z * 0.0007, -u.params.z * 0.0018);
-    let cloud_domain = direction * vec3<f32>(4.8, 8.5, 4.8) + cloud_flow + vec3<f32>(seed * 0.11, seed * 0.07, seed * 0.17);
+    let cloud_flow = vec3<f32>(u.params.z * 0.0009, u.params.z * 0.00015, -u.params.z * 0.00065);
+    let cloud_domain = direction * vec3<f32>(3.8, 6.2, 3.8) + cloud_flow + vec3<f32>(seed * 0.11, seed * 0.07, seed * 0.17);
     let warp = vec3<f32>(
-        noise3(cloud_domain * 0.65 + vec3<f32>(4.1, 9.2, 2.7)),
-        noise3(cloud_domain * 0.65 + vec3<f32>(17.3, 1.4, 8.8)),
-        noise3(cloud_domain * 0.65 + vec3<f32>(7.6, 19.1, 3.2))
+        noise3(cloud_domain * 0.58 + vec3<f32>(4.1, 9.2, 2.7)),
+        noise3(cloud_domain * 0.58 + vec3<f32>(17.3, 1.4, 8.8)),
+        noise3(cloud_domain * 0.58 + vec3<f32>(7.6, 19.1, 3.2))
     ) - vec3<f32>(0.5);
-    let cloud_density = smoothstep(0.50, 0.71, cloud_fbm(cloud_domain + warp * 1.9));
-    let cloud_presence = cloud_density * smoothstep(-0.10, 0.18, direction.y) * 0.56;
+    let cloud_field = cloud_fbm(cloud_domain + warp * 0.42);
+    let cloud_density = smoothstep(0.48, 0.69, cloud_field);
+    let cloud_presence = cloud_density * smoothstep(-0.08, 0.20, direction.y) * 0.62;
     let cloud_day = vec3<f32>(0.91, 0.95, 0.98);
     let cloud_night = vec3<f32>(0.08, 0.12, 0.20);
     sky_color = mix(sky_color, mix(cloud_night, cloud_day, daylight), cloud_presence);
@@ -1355,16 +1637,16 @@ struct Controls {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= 512u || id.y >= 512u) {
+    if (id.x >= 1024u || id.y >= 1024u) {
         return;
     }
-    let physical_x = (id.x + controls.ring.x) % 512u;
-    let physical_y = (id.y + controls.ring.y) % 512u;
-    let index = physical_y * 512u + physical_x;
-    let uv = vec2<f32>(f32(id.x), f32(id.y)) / 511.0;
+    let physical_x = (id.x + controls.ring.x) % 1024u;
+    let physical_y = (id.y + controls.ring.y) % 1024u;
+    let index = physical_y * 1024u + physical_x;
+    let uv = vec2<f32>(f32(id.x), f32(id.y)) / 1023.0;
     let world = controls.origin + uv * controls.world_size;
-    let fresh_x = (controls.shift.x > 0 && id.x >= 512u - u32(controls.shift.x)) || (controls.shift.x < 0 && id.x < u32(-controls.shift.x));
-    let fresh_y = (controls.shift.y > 0 && id.y >= 512u - u32(controls.shift.y)) || (controls.shift.y < 0 && id.y < u32(-controls.shift.y));
+    let fresh_x = (controls.shift.x > 0 && id.x >= 1024u - u32(controls.shift.x)) || (controls.shift.x < 0 && id.x < u32(-controls.shift.x));
+    let fresh_y = (controls.shift.y > 0 && id.y >= 1024u - u32(controls.shift.y)) || (controls.shift.y < 0 && id.y < u32(-controls.shift.y));
     var height = select(heights[index] * controls.decay, 0.0, fresh_x || fresh_y);
     for (var i = 0u; i < controls.count; i = i + 1u) {
         let stamp = stamps[i];
@@ -1402,9 +1684,9 @@ struct VertexOutput {
     @location(3) edge_slope: f32,
 }
 fn ring_index(x: i32, y: i32) -> u32 {
-    let px = (u32(clamp(x, 0, 511)) + u32(u.world.z)) % 512u;
-    let py = (u32(clamp(y, 0, 511)) + u32(u.world.w)) % 512u;
-    return py * 512u + px;
+    let px = (u32(clamp(x, 0, 1023)) + u32(u.world.z)) % 1024u;
+    let py = (u32(clamp(y, 0, 1023)) + u32(u.world.w)) % 1024u;
+    return py * 1024u + px;
 }
 fn sample_height(x: i32, y: i32) -> f32 {
     return heights[ring_index(x, y)];
@@ -1436,12 +1718,17 @@ fn terrain_base(p: vec2<f32>) -> f32 {
     return (broad - 0.5) * 3.0 + (middle - 0.5) * 0.82 + (fine - 0.5) * 0.2 + (detail - 0.5) * 0.07;
 }
 fn deformation_at(p: vec2<f32>) -> f32 {
-    let map_uv = (p - (u.world.xy - vec2<f32>(40.0))) / 80.0;
+    let map_uv = (p - (u.world.xy - vec2<f32>(130.0))) / 260.0;
     if (any(map_uv < vec2<f32>(0.0)) || any(map_uv > vec2<f32>(1.0))) {
         return 0.0;
     }
-    let grid = vec2<i32>(round(map_uv * 511.0));
-    return sample_height(grid.x, grid.y);
+    let grid = map_uv * 1023.0;
+    let lower = vec2<i32>(floor(grid));
+    let upper = min(lower + vec2<i32>(1), vec2<i32>(1023));
+    let blend = fract(grid);
+    let a = mix(sample_height(lower.x, lower.y), sample_height(upper.x, lower.y), blend.x);
+    let b = mix(sample_height(lower.x, upper.y), sample_height(upper.x, upper.y), blend.x);
+    return mix(a, b, blend.y);
 }
 fn surface_height(p: vec2<f32>) -> f32 {
     return terrain_base(p) + deformation_at(p);
@@ -1518,19 +1805,20 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let subsurface_fill = vec3<f32>(0.42, 0.58, 0.79) * cavity * (0.035 + max(dot(-normal, sun), 0.0) * 0.045);
     let ambient = mix(0.105, 0.39, daylight);
     var lit = cavity_color * (ambient + diffuse * 0.72) * ao + subsurface_fill;
-    let glitter_uv = p * 28.0;
+    let glitter_uv = p * 42.0;
     let glitter_cell = floor(glitter_uv);
     let glitter_local = fract(glitter_uv);
     let glitter_seed = hash21(glitter_cell);
     let glitter_offset = vec2<f32>(hash21(glitter_cell + vec2<f32>(13.1, 4.7)), hash21(glitter_cell + vec2<f32>(5.3, 19.2)));
-    let glitter_point = 1.0 - smoothstep(0.025, 0.12, length(glitter_local - glitter_offset));
-    let glitter_density = smoothstep(0.945, 0.997, glitter_seed);
+    let glitter_point = 1.0 - smoothstep(0.012, 0.075, length(glitter_local - glitter_offset));
+    let glitter_density = smoothstep(0.91, 0.994, glitter_seed);
     let crystal_random = vec3<f32>(hash21(glitter_cell + vec2<f32>(17.0, 2.0)) - 0.5, hash21(glitter_cell + vec2<f32>(3.0, 29.0)) - 0.5, hash21(glitter_cell + vec2<f32>(37.0, 11.0)) - 0.5);
-    let crystal_normal = normalize(normal + crystal_random * 0.20);
+    let crystal_normal = normalize(normal + crystal_random * 0.28);
     let crystal_reflection = reflect(-sun, crystal_normal);
-    let angular_glint = pow(max(dot(crystal_reflection, view_direction), 0.0), 88.0);
-    let glint = glitter_point * glitter_density * angular_glint * daylight;
-    lit += vec3<f32>(0.92, 0.97, 1.0) * glint * 4.2;
+    let angular_glint = pow(max(dot(crystal_reflection, view_direction), 0.0), 54.0);
+    let sparkle_flicker = 0.72 + 0.28 * sin(u.params.z * 4.6 + glitter_seed * 117.0);
+    let glint = glitter_point * glitter_density * angular_glint * daylight * sparkle_flicker;
+    lit += vec3<f32>(0.92, 0.97, 1.0) * glint * 6.8;
     if (u.params.y > 0.5) {
         let to_pixel = normalize(input.world_position - u.camera.xyz);
         let cone = dot(to_pixel, normalize(u.forward.xyz));
@@ -1697,10 +1985,10 @@ fn terrain_base(p: vec2<f32>) -> f32 {
     return (broad - 0.5) * 3.0 + (middle - 0.5) * 0.82 + (fine - 0.5) * 0.2 + (detail - 0.5) * 0.07;
 }
 fn ground_height(p: vec2<f32>) -> f32 {
-    let grid = clamp(round((p - (u.world.xy - vec2<f32>(40.0))) / 80.0 * 511.0), vec2<f32>(0.0), vec2<f32>(511.0));
+    let grid = clamp(round((p - (u.world.xy - vec2<f32>(130.0))) / 260.0 * 1023.0), vec2<f32>(0.0), vec2<f32>(1023.0));
     let logical = vec2<u32>(grid);
     let ring = vec2<u32>(u.world.zw);
-    let physical = (logical.y + ring.y) % 512u * 512u + (logical.x + ring.x) % 512u;
+    let physical = (logical.y + ring.y) % 1024u * 1024u + (logical.x + ring.x) % 512u;
     return -1.4 + terrain_base(p) + heights[physical];
 }
 @vertex
@@ -1937,7 +2225,7 @@ mod shader_validation_tests {
                     world_size: WORLD_SIZE,
                     decay: 0.9996,
                     padding: 0.0,
-                    origin: [-40.0, -40.0],
+                    origin: [-130.0, -130.0],
                     ring: [0, 0],
                     shift: [0, 0],
                     padding2: [0, 0],

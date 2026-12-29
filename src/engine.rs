@@ -1,4 +1,5 @@
 use glam::{Vec2, Vec3};
+use serde::{Deserialize, Serialize};
 
 pub fn snow_surface_height(x: f32, z: f32) -> f32 {
     snow_surface_height_seed(x, z, 0)
@@ -68,11 +69,17 @@ fn generate_terrain_seed() -> u32 {
     value.max(1)
 }
 
+
+pub fn generate_world_identity() -> (String, u32) {
+    let seed = generate_terrain_seed();
+    (format!("FROST-{:08X}", seed), seed)
+}
+
 use std::collections::VecDeque;
 use winit::keyboard::KeyCode;
 
 pub const GROUND_Y: f32 = -1.4;
-pub const WORLD_SIZE: f32 = 80.0;
+pub const WORLD_SIZE: f32 = 260.0;
 
 #[cfg(test)]
 mod terrain_tests {
@@ -181,6 +188,20 @@ pub struct Player {
     step_timer: f32,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WorldSave {
+    pub name: String,
+    pub code: String,
+    pub seed: u32,
+    pub position: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub flashlight: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub screenshot: Option<String>,
+}
+
 pub struct GameWorld {
     pub player: Player,
     pub terrain_seed: u32,
@@ -189,7 +210,10 @@ pub struct GameWorld {
 
 impl GameWorld {
     pub fn new() -> Self {
-        let terrain_seed = generate_terrain_seed();
+        Self::with_seed(generate_terrain_seed())
+    }
+
+    pub fn with_seed(terrain_seed: u32) -> Self {
         Self {
             player: Player {
                 position: Vec3::new(0.0, snow_collision_height_seed(0.0, 9.0, terrain_seed), 9.0),
@@ -206,6 +230,17 @@ impl GameWorld {
             terrain_seed,
             footprints: VecDeque::with_capacity(16),
         }
+    }
+
+    pub fn from_save(save: &WorldSave) -> Self {
+        let mut world = Self::with_seed(save.seed);
+        world.player.position = Vec3::from_array(save.position);
+        world.player.yaw = save.yaw;
+        world.player.pitch = save.pitch;
+        world.player.flashlight = save.flashlight;
+        world.player.velocity = Vec3::ZERO;
+        world.player.grounded = true;
+        world
     }
 
     pub fn forward(&self) -> Vec3 {

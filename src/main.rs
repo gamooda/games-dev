@@ -4,14 +4,15 @@ mod audio;
 mod diagnostics;
 mod engine;
 mod render;
+mod storage;
 
 use anyhow::{Context, Result};
 use audio::Audio;
-use engine::{GameEvent, GameWorld, Settings};
-use render::Renderer;
+use engine::{GameEvent, GameWorld, Settings, WorldSave};
+use render::{MenuAction, MenuModel, MenuScreen, Renderer};
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -22,11 +23,11 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     world: GameWorld,
+    current_world: Option<WorldSave>,
+    menu: MenuModel,
     settings: Settings,
     keys: HashSet<KeyCode>,
     audio: Option<Audio>,
-    paused: bool,
-    settings_open: bool,
     exit_requested: bool,
     last_update: Instant,
     accumulator: f32,
@@ -38,6 +39,8 @@ impl App {
             window: None,
             renderer: None,
             world: GameWorld::new(),
+            current_world: None,
+            menu: MenuModel::new(storage::load_worlds()),
             settings: Settings::default(),
             keys: HashSet::new(),
             audio: match Audio::new() {
@@ -47,8 +50,6 @@ impl App {
                     None
                 }
             },
-            paused: false,
-            settings_open: false,
             exit_requested: false,
             last_update: Instant::now(),
             accumulator: 0.0,
@@ -58,13 +59,105 @@ impl App {
     fn capture_mouse(&self, capture: bool) {
         if let Some(window) = &self.window {
             if capture {
-                let _ = window
-                    .set_cursor_grab(CursorGrabMode::Locked)
+                let _ = window.set_cursor_grab(CursorGrabMode::Locked)
                     .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
                 window.set_cursor_visible(false);
             } else {
                 let _ = window.set_cursor_grab(CursorGrabMode::None);
                 window.set_cursor_visible(true);
+            }
+        }
+    }
+
+    fn timestamp() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+    }
+
+    fn make_save(&self, name: String, code: String, seed: u32) -> WorldSave {
+        let now = Self::timestamp();
+        WorldSave {
+            name,
+            code,
+            seed,
+            position: self.world.player.position.to_array(),
+            yaw: self.world.player.yaw,
+            pitch: self.world.player.pitch,
+            flashlight: self.world.player.flashlight,
+            created_at: now,
+            updated_at: now,
+            screenshot: None,
+        }
+    }
+
+    fn persist_current_world(&mut self, screenshot: Option<String>) {
+        let Some(mut save) = self.current_world.clone() else {
+            return;
+        };
+        save.position = self.world.player.position.to_array();
+        save.yaw = self.world.player.yaw;
+        save.pitch = self.world.player.pitch;
+        save.flashlight = self.world.player.flashlight;
+        save.updated_at = Self::timestamp();
+        if let Some(path) = screenshot {
+            save.screenshot = Some(path);
+        }
+        match storage::save_world(&save) {
+            Ok(()) => {
+                self.current_world = Some(save);
+                self.menu.worlds = storage::load_worlds();
+            }
+            Err(error) => diagnostics::log_error("Не удалось сохранить мир", &format!("{error:#}")),
+        }
+    }
+
+    fn handle_menu_action(&mut self) {
+        let Some(action) = self.menu.action.take() else {
+            return;
+        };
+        match action {
+            MenuAction::CreateWorld { name, code, seed } => {
+                self.world = GameWorld::with_seed(seed);
+                let save = self.make_save(name, code, seed);
+                if let Err(error) = storage::save_world(&save) {
+                    diagnostics::log_error("Не удалось создать мир", &format!("{error:#}"));
+                }
+                self.current_world = Some(save);
+                self.menu.worlds = storage::load_worlds();
+                self.menu.screen = MenuScreen::InGame;
+                self.capture_mouse(true);
+            }
+            MenuAction::LoadWorld(code) => {
+                if let Some(save) = self.menu.worlds.iter().find(|entry| entry.code == code).cloned() {
+                    self.world = GameWorld::from_save(&save);
+                    self.current_world = Some(save);
+                    self.menu.screen = MenuScreen::InGame;
+                    self.capture_mouse(true);
+                }
+            }
+            MenuAction::RenameWorld { code, name } => {
+                if let Some(mut save) = self.menu.worlds.iter().find(|entry| entry.code == code).cloned() {
+                    save.name = name;
+                    save.updated_at = Self::timestamp();
+                    if let Err(error) = storage::save_world(&save) {
+                        diagnostics::log_error("Не удалось переименовать мир", &format!("{error:#}"));
+                    } else {
+                        if self.current_world.as_ref().map(|world| world.code.as_str()) == Some(code.as_str()) {
+                            self.current_world = Some(save);
+                        }
+                        self.menu.worlds = storage::load_worlds();
+                        self.menu.screen = MenuScreen::WorldList;
+                    }
+                }
+            }
+            MenuAction::SaveAndExit => {
+                self.menu.screen = MenuScreen::Snapshot;
+                self.capture_mouse(false);
+            }
+            MenuAction::Quit => {
+                if self.menu.screen == MenuScreen::InGame {
+                    self.persist_current_world(None);
+                }
+                self.exit_requested = true;
             }
         }
     }
@@ -81,11 +174,14 @@ impl App {
                 }
                 match code {
                     KeyCode::Escape => {
-                        self.paused = !self.paused;
-                        self.settings_open = false;
-                        self.capture_mouse(!self.paused);
+                        match self.menu.screen {
+                            MenuScreen::InGame => self.menu.screen = MenuScreen::Pause,
+                            MenuScreen::Pause | MenuScreen::PauseSettings => self.menu.screen = MenuScreen::InGame,
+                            _ => {}
+                        }
+                        self.capture_mouse(self.menu.screen == MenuScreen::InGame);
                     }
-                    KeyCode::KeyF if !self.paused => {
+                    KeyCode::KeyF if self.menu.screen == MenuScreen::InGame => {
                         self.world.player.flashlight = !self.world.player.flashlight;
                     }
                     _ => {}
@@ -98,11 +194,11 @@ impl App {
     }
 
     fn update(&mut self, dt: f32) {
-        if self.paused {
+        if self.menu.screen != MenuScreen::InGame {
             return;
         }
         for event in self.world.update(dt, &self.keys) {
-            if let Some(audio) = &self.audio {
+            if let Some(audio) = &mut self.audio {
                 match event {
                     GameEvent::Footstep => audio.footstep(),
                     GameEvent::Landing => audio.landing(),
@@ -115,22 +211,22 @@ impl App {
         let Some(window) = self.window.clone() else {
             return;
         };
-        let old_paused = self.paused;
+        let snapshot_frame = self.menu.screen == MenuScreen::Snapshot;
         if let Some(renderer) = &mut self.renderer {
-            if let Err(error) = renderer.render(
-                &window,
-                &self.world,
-                &mut self.settings,
-                &mut self.paused,
-                &mut self.settings_open,
-                &mut self.exit_requested,
-            ) {
+            if let Err(error) = renderer.render(&window, &self.world, &mut self.settings, &mut self.menu) {
                 diagnostics::report_error("Ошибка рендеринга Frostfall", &format!("{error:#}"));
                 self.exit_requested = true;
             }
         }
-        if old_paused != self.paused {
-            self.capture_mouse(!self.paused);
+        self.handle_menu_action();
+        if snapshot_frame {
+            let screenshot = self.current_world.as_ref()
+                .and_then(|save| storage::capture_window(&window, &save.code));
+            self.persist_current_world(screenshot);
+            self.current_world = None;
+            self.menu.worlds = storage::load_worlds();
+            self.menu.screen = MenuScreen::WorldList;
+            self.capture_mouse(false);
         }
         if let Some(audio) = &self.audio {
             audio.set_volume(self.settings.volume);
@@ -162,7 +258,7 @@ impl ApplicationHandler for App {
             Ok(renderer) => {
                 self.renderer = Some(renderer);
                 self.window = Some(window);
-                self.capture_mouse(true);
+                self.capture_mouse(false);
                 self.last_update = Instant::now();
             }
             Err(error) => {
@@ -180,14 +276,17 @@ impl ApplicationHandler for App {
             renderer.handle_window_event(window, &event);
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.persist_current_world(None);
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size.width, size.height);
                 }
             }
             WindowEvent::Focused(false) => self.capture_mouse(false),
-            WindowEvent::Focused(true) if !self.paused => self.capture_mouse(true),
+            WindowEvent::Focused(true) if self.menu.screen == MenuScreen::InGame => self.capture_mouse(true),
             WindowEvent::KeyboardInput { event, .. } => self.key_event(event),
             WindowEvent::RedrawRequested => self.render(event_loop),
             _ => {}
@@ -200,12 +299,11 @@ impl ApplicationHandler for App {
         _device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
-        if self.paused {
+        if self.menu.screen != MenuScreen::InGame {
             return;
         }
         if let DeviceEvent::MouseMotion { delta } = event {
-            self.world
-                .mouse_motion(delta.0, delta.1, self.settings.sensitivity);
+            self.world.mouse_motion(delta.0, delta.1, self.settings.sensitivity);
         }
     }
 

@@ -1,49 +1,50 @@
-use anyhow::{Context, Result};
-use rodio::buffer::SamplesBuffer;
-use rodio::{OutputStream, Sink};
+use rodio::{Decoder, OutputStream, Sink, Source};
+use std::io::Cursor;
+
+const SNOW_FOOTSTEPS: [&[u8]; 5] = [
+    include_bytes!("../assets/audio/footstep_snow_000.ogg"),
+    include_bytes!("../assets/audio/footstep_snow_001.ogg"),
+    include_bytes!("../assets/audio/footstep_snow_002.ogg"),
+    include_bytes!("../assets/audio/footstep_snow_003.ogg"),
+    include_bytes!("../assets/audio/footstep_snow_004.ogg"),
+];
 
 pub struct Audio {
     _stream: OutputStream,
     sink: Sink,
+    variation: usize,
 }
 
 impl Audio {
-    pub fn new() -> Result<Self> {
+    pub fn new() -> anyhow::Result<Self> {
         let (stream, handle) =
-            OutputStream::try_default().context("Не найдено устройство вывода звука")?;
-        let sink = Sink::try_new(&handle).context("Не удалось создать аудиоканал")?;
-        Ok(Self { _stream: stream, sink })
+            OutputStream::try_default().map_err(|error| anyhow::anyhow!("Не найдено устройство вывода звука: {error}"))?;
+        let sink = Sink::try_new(&handle)
+            .map_err(|error| anyhow::anyhow!("Не удалось создать аудиоканал: {error}"))?;
+        Ok(Self {
+            _stream: stream,
+            sink,
+            variation: 0,
+        })
     }
 
     pub fn set_volume(&self, volume: f32) {
         self.sink.set_volume(volume.clamp(0.0, 1.0));
     }
 
-    pub fn footstep(&self) {
-        let mut seed = 3917u32;
-        let samples = (0..2646)
-            .map(|i| {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let noise = ((seed >> 8) as f32 / 16_777_215.0) * 2.0 - 1.0;
-                let t = i as f32 / 2646.0;
-                let envelope = (1.0 - t).powf(2.4);
-                (noise * 0.18 + (t * 190.0).sin() * 0.08) * envelope
-            })
-            .collect::<Vec<f32>>();
-        self.sink.append(SamplesBuffer::new(1, 22_050, samples));
+    pub fn footstep(&mut self) {
+        let index = self.variation % SNOW_FOOTSTEPS.len();
+        self.variation = self.variation.wrapping_add(1);
+        if let Ok(source) = Decoder::new(Cursor::new(SNOW_FOOTSTEPS[index])) {
+            self.sink.append(source.amplify(0.88));
+        }
     }
 
-    pub fn landing(&self) {
-        let mut seed = 9271u32;
-        let samples = (0..6615)
-            .map(|i| {
-                seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
-                let noise = ((seed >> 8) as f32 / 16_777_215.0) * 2.0 - 1.0;
-                let t = i as f32 / 6615.0;
-                let envelope = (1.0 - t).powf(3.0);
-                (noise * 0.12 + (t * 48.0 * std::f32::consts::TAU).sin() * 0.24) * envelope
-            })
-            .collect::<Vec<f32>>();
-        self.sink.append(SamplesBuffer::new(1, 22_050, samples));
+    pub fn landing(&mut self) {
+        let index = self.variation.wrapping_add(3) % SNOW_FOOTSTEPS.len();
+        self.variation = self.variation.wrapping_add(1);
+        if let Ok(source) = Decoder::new(Cursor::new(SNOW_FOOTSTEPS[index])) {
+            self.sink.append(source.speed(0.72).amplify(1.12));
+        }
     }
 }
