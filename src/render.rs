@@ -921,7 +921,7 @@ fn newly_added_footprints(previous: &[Footprint], current: &[Footprint]) -> Vec<
     let overlap_limit = previous.len().min(current.len());
     let overlap = (0..=overlap_limit)
         .rev()
-        .find(|count| previous[previous.len() - count..] == current[..*count])
+        .find(|count| previous[previous.len() - *count..] == current[..*count])
         .unwrap_or(0);
     current[overlap..].to_vec()
 }
@@ -1126,8 +1126,11 @@ fn terrain_base(p: vec2<f32>) -> f32 {
     let broad = value_noise(p * 0.075);
     let rotated = vec2<f32>(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8);
     let middle = value_noise(rotated * 0.19 + vec2<f32>(13.7, 4.2));
-    let fine = value_noise(vec2<f32>(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36) * 0.38 + vec2<f32>(5.1, 17.3));
-    return (broad - 0.5) * 2.8 + (middle - 0.5) * 0.72 + (fine - 0.5) * 0.18;
+    let fine_rotated = vec2<f32>(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36);
+    let fine = value_noise(fine_rotated * 0.38 + vec2<f32>(5.1, 17.3));
+    let detail_rotated = vec2<f32>(p.x * 0.6 + p.y * 0.8, -p.x * 0.8 + p.y * 0.6);
+    let detail = value_noise(detail_rotated * 0.76 + vec2<f32>(29.4, 11.8));
+    return (broad - 0.5) * 3.0 + (middle - 0.5) * 0.82 + (fine - 0.5) * 0.2 + (detail - 0.5) * 0.07;
 }
 fn surface_height(x: i32, y: i32) -> f32 {
     let p = vec2<f32>(f32(x), f32(y)) / 511.0 * 80.0 - vec2<f32>(40.0);
