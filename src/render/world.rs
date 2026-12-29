@@ -7,16 +7,16 @@ pub(super) const TERRAIN_RENDER_SIZE: f32 = 220.0;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct MeshVertex {
-    position: [f32; 3],
-    normal: [f32; 3],
+    pub(super) position: [f32; 3],
+    pub(super) normal: [f32; 3],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Instance {
-    position: [f32; 3],
-    scale: [f32; 3],
-    color: [f32; 4],
+    pub(super) position: [f32; 3],
+    pub(super) scale: [f32; 3],
+    pub(super) color: [f32; 4],
 }
 
 pub(super) fn build_terrain_vertices() -> Vec<[f32; 2]> {

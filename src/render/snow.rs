@@ -173,7 +173,7 @@ fn hash21_cpu(x: f32, y: f32) -> f32 {
     ((q.x + q.y) * q.z).fract()
 }
 
-fn snowflake_landing_position(cell_x: i64, cell_z: i64, seed: u32, time: f32) -> [f32; 2] {
+pub(super) fn snowflake_landing_position(cell_x: i64, cell_z: i64, seed: u32, time: f32) -> [f32; 2] {
     let seed_value = (seed & 0xffff) as f32 * 0.001;
     let x = cell_x as f32;
     let z = cell_z as f32;
