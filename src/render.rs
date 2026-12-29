@@ -3,7 +3,7 @@ use crate::engine::{Footprint, GameWorld, Settings, GROUND_Y, WORLD_SIZE};
 use anyhow::{anyhow, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use egui::{Align2, Color32, Id, LayerId, Order, Stroke};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -1080,8 +1080,8 @@ impl Renderer {
             }
         }
         if self.snow_particle_cycles.len() > 1600 {
-            self.snow_particle_cycles.retain(|(x, z), _| {
-                (x - center_x).abs() < 30 && (z - center_z).abs() < 30
+            self.snow_particle_cycles.retain(|key, _| {
+                (key.0 - center_x).abs() < 30 && (key.1 - center_z).abs() < 30
             });
         }
     }
