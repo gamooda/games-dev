@@ -1,26 +1,38 @@
-use glam::{Vec2, Vec3};
-
 pub fn snow_surface_height(x: f32, z: f32) -> f32 {
+    snow_surface_height_seed(x, z, 0)
+}
+
+pub fn snow_surface_height_seed(x: f32, z: f32, seed: u32) -> f32 {
     let p = Vec2::new(x, z);
-    let broad = terrain_value_noise(p * 0.075);
+    let offset = terrain_seed_offset(seed);
+    let broad = terrain_value_noise(p * 0.075 + offset);
     let rotated = Vec2::new(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8);
-    let middle = terrain_value_noise(rotated * 0.19 + Vec2::new(13.7, 4.2));
+    let middle = terrain_value_noise(rotated * 0.19 + Vec2::new(13.7, 4.2) + offset * 2.0);
     let fine_rotated = Vec2::new(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36);
-    let fine = terrain_value_noise(fine_rotated * 0.38 + Vec2::new(5.1, 17.3));
+    let fine = terrain_value_noise(fine_rotated * 0.38 + Vec2::new(5.1, 17.3) + offset * 3.0);
     let detail_rotated = Vec2::new(p.x * 0.6 + p.y * 0.8, -p.x * 0.8 + p.y * 0.6);
-    let detail = terrain_value_noise(detail_rotated * 0.76 + Vec2::new(29.4, 11.8));
+    let detail = terrain_value_noise(detail_rotated * 0.76 + Vec2::new(29.4, 11.8) + offset * 4.0);
     GROUND_Y + (broad - 0.5) * 3.0 + (middle - 0.5) * 0.82 + (fine - 0.5) * 0.2 + (detail - 0.5) * 0.07
 }
 
 pub fn snow_collision_height(x: f32, z: f32) -> f32 {
-    let mut height = snow_surface_height(x, z);
+    snow_collision_height_seed(x, z, 0)
+}
+
+pub fn snow_collision_height_seed(x: f32, z: f32, seed: u32) -> f32 {
+    let mut height = snow_surface_height_seed(x, z, seed);
     for index in 0..16 {
         let angle = index as f32 * std::f32::consts::TAU / 16.0;
         let direction = Vec2::new(angle.cos(), angle.sin());
-        height = height.max(snow_surface_height(x + direction.x * 0.14, z + direction.y * 0.14));
-        height = height.max(snow_surface_height(x + direction.x * 0.27, z + direction.y * 0.27));
+        height = height.max(snow_surface_height_seed(x + direction.x * 0.14, z + direction.y * 0.14, seed));
+        height = height.max(snow_surface_height_seed(x + direction.x * 0.27, z + direction.y * 0.27, seed));
     }
     height + 0.035
+}
+
+fn terrain_seed_offset(seed: u32) -> Vec2 {
+    let value = (seed & 0xffff) as f32 * 0.001;
+    Vec2::new(value, value * 0.731 + 17.0)
 }
 
 fn terrain_hash(p: Vec2) -> f32 {
@@ -42,6 +54,16 @@ fn terrain_value_noise(p: Vec2) -> f32 {
     let lower = a + (b - a) * blend.x;
     let upper = c + (d - c) * blend.x;
     lower + (upper - lower) * blend.y
+}
+
+fn generate_terrain_seed() -> u32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let mut value = (time.as_nanos() as u64 ^ time.as_secs().rotate_left(23)) as u32;
+    value ^= value << 13;
+    value ^= value >> 17;
+    value ^= value << 5;
+    value.max(1)
 }
 
 use std::collections::VecDeque;
@@ -84,6 +106,24 @@ mod terrain_tests {
                 assert!((terrain_hash(p) - expected).abs() < 0.000001);
             }
         }
+    }
+
+    #[test]
+    fn different_seeds_generate_different_worlds() {
+        let first = snow_surface_height_seed(18.25, -42.75, 123);
+        let second = snow_surface_height_seed(18.25, -42.75, 987654);
+        assert!((first - second).abs() > 0.0001);
+    }
+
+    #[test]
+    fn world_coordinates_are_not_clamped() {
+        let mut world = GameWorld::new();
+        world.player.position.x = 50.0;
+        world.player.position.z = -75.0;
+        world.player.grounded = true;
+        world.update(1.0 / 120.0, &std::collections::HashSet::new());
+        assert!(world.player.position.x > 38.0);
+        assert!(world.player.position.z < -38.0);
     }
 
     #[test]
@@ -141,14 +181,16 @@ pub struct Player {
 
 pub struct GameWorld {
     pub player: Player,
+    pub terrain_seed: u32,
     footprints: VecDeque<Footprint>,
 }
 
 impl GameWorld {
     pub fn new() -> Self {
+        let terrain_seed = generate_terrain_seed();
         Self {
             player: Player {
-                position: Vec3::new(0.0, snow_collision_height(0.0, 9.0), 9.0),
+                position: Vec3::new(0.0, snow_collision_height_seed(0.0, 9.0, terrain_seed), 9.0),
                 velocity: Vec3::ZERO,
                 yaw: 0.0,
                 pitch: 0.0,
@@ -159,6 +201,7 @@ impl GameWorld {
                 jump_was_down: false,
                 step_timer: 0.0,
             },
+            terrain_seed,
             footprints: VecDeque::with_capacity(16),
         }
     }
@@ -301,7 +344,7 @@ impl GameWorld {
         } else {
             self.player.velocity.z = 0.0;
         }
-        let ground_height = snow_collision_height(self.player.position.x, self.player.position.z);
+        let ground_height = snow_collision_height_seed(self.player.position.x, self.player.position.z, self.terrain_seed);
         if self.player.grounded {
             self.player.position.y = ground_height;
             self.player.velocity.y = 0.0;
@@ -331,15 +374,6 @@ impl GameWorld {
             }
         } else {
             self.player.step_timer = 0.0;
-        }
-
-        if self.player.position.x.abs() > 38.0 {
-            self.player.position.x = self.player.position.x.clamp(-38.0, 38.0);
-            self.player.velocity.x = 0.0;
-        }
-        if self.player.position.z.abs() > 38.0 {
-            self.player.position.z = self.player.position.z.clamp(-38.0, 38.0);
-            self.player.velocity.z = 0.0;
         }
 
         events
