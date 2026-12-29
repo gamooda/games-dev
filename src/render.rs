@@ -13,7 +13,7 @@ use winit::window::Window;
 
 const GRID: u32 = 512;
 const STAMP_COUNT: usize = 32;
-const SNOW_PARTICLE_COUNT: u32 = 820;
+const SNOW_PARTICLE_COUNT: u32 = 1600;
 const TERRAIN_CELL_SIZE: f32 = WORLD_SIZE / (GRID - 1) as f32;
 
 #[repr(C)]
@@ -1058,14 +1058,14 @@ fn snowflake_cell_position(cell_x: i64, cell_z: i64, seed: u32, time: f32) -> ([
 
 impl Renderer {
     fn collect_snowfall_impacts(&mut self, time: f32, camera_x: f32, camera_z: f32, seed: u32) {
-        let center_x = (camera_x / 2.0).floor() as i64;
-        let center_z = (camera_z / 2.0).floor() as i64;
+        let center_x = (camera_x / 1.25).floor() as i64;
+        let center_z = (camera_z / 1.25).floor() as i64;
         if self.snow_window_cell != Some((center_x, center_z)) {
             self.snow_window_cell = Some((center_x, center_z));
         }
         for index in 0..SNOW_PARTICLE_COUNT {
-            let cell_x = center_x + (index % 32) as i64 - 16;
-            let cell_z = center_z + (index / 32) as i64 - 13;
+            let cell_x = center_x + (index % 40) as i64 - 20;
+            let cell_z = center_z + (index / 40) as i64 - 20;
             let key = (cell_x, cell_z);
             let (position, _, cycle) = snowflake_cell_position(cell_x, cell_z, seed, time);
             let previous = self.snow_particle_cycles.insert(key, cycle);
@@ -1698,20 +1698,20 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     } else if (corner_index == 5u) {
         corner = vec2<f32>(-1.0, 1.0);
     }
-    let camera_cell = floor(u.camera.xz / 2.0);
-    let cell = camera_cell + vec2<f32>(f32(particle % 32u) - 16.0, f32(particle / 32u) - 13.0);
+    let camera_cell = floor(u.camera.xz / 1.25);
+    let cell = camera_cell + vec2<f32>(f32(particle % 40u) - 20.0, f32(particle / 40u) - 20.0);
     let seed = hash21(cell + vec2<f32>(u.params.w * 0.17, -u.params.w * 0.13));
     let jitter = vec2<f32>(
         hash21(cell + vec2<f32>(17.3 + u.params.w, 4.1)),
         hash21(cell + vec2<f32>(3.7, 29.1 + u.params.w))
-    ) * 1.8;
+    ) * 1.25;
     let speed = 0.025 + seed * 0.014;
     let phase = u.params.z * speed + hash21(cell + vec2<f32>(71.0, 19.0));
     let fall = fract(phase);
     let wind = vec2<f32>(sin(u.params.z * 0.12 + seed * 9.0) * 0.45, cos(u.params.z * 0.09 + seed * 13.0) * 0.32);
-    let world_xz = cell * 2.0 + jitter + wind * fall;
+    let world_xz = cell * 1.25 + jitter + wind * fall;
     let ground = ground_height(world_xz);
-    var world = vec3<f32>(world_xz.x, ground + (1.0 - fall) * 18.0, world_xz.y);
+    var world = vec3<f32>(world_xz.x, ground + (1.0 - fall) * 16.0, world_xz.y);
     let right = normalize(cross(u.forward.xyz, vec3<f32>(0.0, 1.0, 0.0)));
     let up = normalize(cross(right, u.forward.xyz));
     let size = (0.006 + seed * 0.022);
