@@ -915,8 +915,6 @@ fn draw_ui(ctx: &egui::Context, state: &mut UiState<'_>) {
                         ui.label(format!("ПОЗИЦИЯ: {:.1} / {:.1}", state.position.x, state.position.z));
                         let minute = ((state.time_of_day / 600.0 * 1440.0 + 720.0) as u32) % 1440;
                         ui.label(format!("ВРЕМЯ: {:02}:{:02}  •  КОЛЁСИКО", minute / 60, minute % 60));
-                        let minute = ((state.time_of_day / 600.0 * 1440.0 + 720.0) as u32) % 1440;
-                        ui.label(format!("ВРЕМЯ: {:02}:{:02}  •  КОЛЁСИКО", minute / 60, minute % 60));
                     });
             });
         return;
@@ -1045,15 +1043,15 @@ fn snowflake_cell_position(cell_x: i64, cell_z: i64, seed: u32, time: f32) -> ([
     let x = cell_x as f32;
     let z = cell_z as f32;
     let cell_seed = hash21_cpu(x + seed_value * 0.17, z - seed_value * 0.13);
-    let jitter_x = hash21_cpu(x + 17.3 + seed_value, z + 4.1) * 1.8;
-    let jitter_z = hash21_cpu(x + 3.7, z + 29.1 + seed_value) * 1.8;
+    let jitter_x = hash21_cpu(x + 17.3 + seed_value, z + 4.1) * 1.25;
+    let jitter_z = hash21_cpu(x + 3.7, z + 29.1 + seed_value) * 1.25;
     let speed = 0.025 + cell_seed * 0.014;
     let phase = time * speed + hash21_cpu(x + 71.0, z + 19.0);
     let cycle = phase.floor() as i64;
     let fall = phase.fract();
     let wind_x = (time * 0.12 + cell_seed * 9.0).sin() * 0.45 * fall;
     let wind_z = (time * 0.09 + cell_seed * 13.0).cos() * 0.32 * fall;
-    ([x * 2.0 + jitter_x + wind_x, z * 2.0 + jitter_z + wind_z], fall, cycle)
+    ([x * 1.25 + jitter_x + wind_x, z * 1.25 + jitter_z + wind_z], fall, cycle)
 }
 
 impl Renderer {
