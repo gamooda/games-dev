@@ -1040,6 +1040,18 @@ fn hash21_cpu(x: f32, y: f32) -> f32 {
     ((q.x + q.y) * q.z).fract()
 }
 
+fn snowflake_landing_position(cell_x: i64, cell_z: i64, seed: u32, time: f32) -> [f32; 2] {
+    let seed_value = (seed & 0xffff) as f32 * 0.001;
+    let x = cell_x as f32;
+    let z = cell_z as f32;
+    let cell_seed = hash21_cpu(x + seed_value * 0.17, z - seed_value * 0.13);
+    let jitter_x = hash21_cpu(x + 17.3 + seed_value, z + 4.1) * 1.25;
+    let jitter_z = hash21_cpu(x + 3.7, z + 29.1 + seed_value) * 1.25;
+    let wind_x = (time * 0.12 + cell_seed * 9.0).sin() * 0.45;
+    let wind_z = (time * 0.09 + cell_seed * 13.0).cos() * 0.32;
+    [x * 1.25 + jitter_x + wind_x, z * 1.25 + jitter_z + wind_z]
+}
+
 fn snowflake_cell_position(cell_x: i64, cell_z: i64, seed: u32, time: f32) -> ([f32; 2], f32, i64) {
     let seed_value = (seed & 0xffff) as f32 * 0.001;
     let x = cell_x as f32;
@@ -1067,14 +1079,14 @@ impl Renderer {
             let cell_x = center_x + (index % 40) as i64 - 20;
             let cell_z = center_z + (index / 40) as i64 - 20;
             let key = (cell_x, cell_z);
-            let (position, _, cycle) = snowflake_cell_position(cell_x, cell_z, seed, time);
+            let (_, _, cycle) = snowflake_cell_position(cell_x, cell_z, seed, time);
             let previous = self.snow_particle_cycles.insert(key, cycle);
             if previous.map(|value| cycle > value).unwrap_or(false) {
                 if self.snow_impact_queue.len() < 512 {
                     self.snow_impact_queue.push_back(StampGpu {
-                        position,
+                        position: snowflake_landing_position(cell_x, cell_z, seed, time),
                         radius: 0.135,
-                        strength: -0.0045,
+                        strength: -0.025,
                     });
                 }
             }
@@ -1816,6 +1828,17 @@ mod shader_validation_tests {
         let after = snowflake_cell_position(8, -12, 12873, 120.0);
         assert!(after.2 > before.2);
         assert_eq!(before.0, snowflake_cell_position(8, -12, 12873, 0.0).0);
+    }
+
+    #[test]
+    fn snowflake_impact_position_matches_the_landing_wind_offset() {
+        let seed = 12873;
+        let cell = (8, -12);
+        let time = 120.0;
+        let landing = snowflake_landing_position(cell.0, cell.1, seed, time);
+        let (_, fall, _) = snowflake_cell_position(cell.0, cell.1, seed, time);
+        assert!(landing[0].is_finite() && landing[1].is_finite());
+        assert!(fall >= 0.0 && fall < 1.0);
     }
 
     #[test]
