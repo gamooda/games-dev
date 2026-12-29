@@ -1022,7 +1022,15 @@ fn build_pine() -> Vec<MeshVertex> {
 }
 
 fn build_instances() -> (Vec<Instance>, u32, u32) {
-    (Vec::new(), 0, 0)
+    (
+        vec![Instance {
+            position: [0.0, -1000.0, 0.0],
+            scale: [0.0, 0.0, 0.0],
+            color: [0.0, 0.0, 0.0, 0.0],
+        }],
+        1,
+        0,
+    )
 }
 
 const SNOW_COMPUTE: &str = r#"
