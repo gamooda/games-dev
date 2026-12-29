@@ -20,6 +20,7 @@ struct SceneUniform {
     camera: [f32; 4],
     forward: [f32; 4],
     params: [f32; 4],
+    sky: [f32; 4],
 }
 
 #[repr(C)]
@@ -70,6 +71,7 @@ pub struct Renderer {
     compute_pipeline: wgpu::ComputePipeline,
     compute_bind_group: wgpu::BindGroup,
     compute_uniform_buffer: wgpu::Buffer,
+    sky_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_vertex_buffer: wgpu::Buffer,
     terrain_index_buffer: wgpu::Buffer,
@@ -318,6 +320,41 @@ impl Renderer {
             bind_group_layouts: &[&scene_layout],
             push_constant_ranges: &[],
         });
+        let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Atmospheric Day Night Sky Shader"),
+            source: wgpu::ShaderSource::Wgsl(SKY_SHADER.into()),
+        });
+        ensure_shader_compiled(&sky_shader, "Шейдер атмосферного неба").await?;
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Atmospheric Sky Pipeline"),
+            layout: Some(&scene_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &sky_shader,
+                entry_point: "vs_main",
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(Self::depth_state(false)),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Snow Terrain Shader"),
             source: wgpu::ShaderSource::Wgsl(TERRAIN_SHADER.into()),
@@ -504,6 +541,7 @@ impl Renderer {
             compute_pipeline,
             compute_bind_group,
             compute_uniform_buffer,
+            sky_pipeline,
             terrain_pipeline,
             terrain_vertex_buffer,
             terrain_index_buffer,
@@ -587,6 +625,12 @@ impl Renderer {
             view_projection: (projection * view).to_cols_array_2d(),
             camera: [camera.x, camera.y, camera.z, 1.0],
             forward: [forward.x, forward.y, forward.z, 0.0],
+            sky: [
+                self.config.width as f32,
+                self.config.height as f32,
+                (settings.fov.to_radians() * 0.5).tan(),
+                0.0,
+            ],
             params: [
                 settings.render_distance,
                 if world.player.flashlight { 1.0 } else { 0.0 },
@@ -701,6 +745,8 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.scene_bind_group, &[]);
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.draw(0..3, 0..1);
             pass.set_pipeline(&self.terrain_pipeline);
             pass.set_vertex_buffer(0, self.terrain_vertex_buffer.slice(..));
             pass.set_index_buffer(self.terrain_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -1046,6 +1092,97 @@ fn build_instances() -> (Vec<Instance>, u32, u32) {
     )
 }
 
+const SKY_SHADER: &str = r#"
+struct Uniforms {
+    view_projection: mat4x4<f32>,
+    camera: vec4<f32>,
+    forward: vec4<f32>,
+    params: vec4<f32>,
+    sky: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+fn hash21(p: vec2<f32>) -> f32 {
+    var q = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q += vec3<f32>(dot(q, q.yzx + vec3<f32>(33.33)));
+    return fract((q.x + q.y) * q.z);
+}
+fn noise2(p: vec2<f32>) -> f32 {
+    let cell = floor(p);
+    let local = fract(p);
+    let blend = local * local * (vec2<f32>(3.0) - 2.0 * local);
+    let a = hash21(cell);
+    let b = hash21(cell + vec2<f32>(1.0, 0.0));
+    let c = hash21(cell + vec2<f32>(0.0, 1.0));
+    let d = hash21(cell + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, blend.x), mix(c, d, blend.x), blend.y);
+}
+fn sun_direction(time: f32) -> vec3<f32> {
+    let phase = fract(time / 600.0 + 0.25);
+    let angle = phase * 6.28318530718;
+    return normalize(vec3<f32>(cos(angle), sin(angle), 0.18));
+}
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    var position = vec2<f32>(-1.0, -1.0);
+    if (index == 1u) {
+        position = vec2<f32>(3.0, -1.0);
+    } else if (index == 2u) {
+        position = vec2<f32>(-1.0, 3.0);
+    }
+    return vec4<f32>(position, 1.0, 1.0);
+}
+@fragment
+fn fs_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = pixel.xy / max(u.sky.xy, vec2<f32>(1.0));
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let forward = normalize(u.forward.xyz);
+    let right = normalize(cross(forward, vec3<f32>(0.0, 1.0, 0.0)));
+    let up = normalize(cross(right, forward));
+    let direction = normalize(forward + right * ndc.x * u.sky.x / max(u.sky.y, 1.0) * u.sky.z + up * ndc.y * u.sky.z);
+    let sun = sun_direction(u.params.z);
+    let daylight = smoothstep(-0.15, 0.12, sun.y);
+    let night = 1.0 - daylight;
+    let elevation = clamp(direction.y, 0.0, 1.0);
+    let day_horizon = vec3<f32>(0.72, 0.84, 0.93);
+    let day_zenith = vec3<f32>(0.24, 0.47, 0.70);
+    let night_horizon = vec3<f32>(0.035, 0.065, 0.12);
+    let night_zenith = vec3<f32>(0.004, 0.009, 0.026);
+    let day_gradient = mix(day_horizon, day_zenith, pow(elevation, 0.72));
+    let night_gradient = mix(night_horizon, night_zenith, pow(elevation, 0.62));
+    var sky_color = mix(night_gradient, day_gradient, daylight);
+    let twilight = (1.0 - smoothstep(0.025, 0.30, abs(sun.y))) * smoothstep(-0.12, 0.30, direction.y);
+    let horizon_weight = pow(1.0 - elevation, 2.4);
+    sky_color = mix(sky_color, vec3<f32>(0.93, 0.43, 0.25), twilight * horizon_weight * 0.82);
+    sky_color = mix(sky_color, vec3<f32>(0.34, 0.30, 0.48), twilight * (1.0 - horizon_weight) * 0.28);
+    let sun_alignment = max(dot(direction, sun), 0.0);
+    let sun_disc = smoothstep(0.99991, 0.999985, sun_alignment);
+    let sun_halo = pow(sun_alignment, 36.0) * 0.48 + pow(sun_alignment, 9.0) * 0.10;
+    sky_color += vec3<f32>(1.0, 0.80, 0.56) * (sun_disc * 3.5 + sun_halo * daylight);
+    let moon_direction = -sun;
+    let moon_alignment = max(dot(direction, moon_direction), 0.0);
+    let moon_disc = smoothstep(0.99994, 0.99999, moon_alignment) * night;
+    let moon_halo = pow(moon_alignment, 42.0) * 0.20 * night;
+    sky_color += vec3<f32>(0.57, 0.71, 0.94) * (moon_disc * 1.65 + moon_halo);
+    let sphere_uv = vec2<f32>(atan2(direction.z, direction.x), asin(clamp(direction.y, -1.0, 1.0)));
+    let star_cell = floor(sphere_uv * vec2<f32>(390.0, 210.0));
+    let star_seed = hash21(star_cell);
+    let star_shape = smoothstep(0.9975, 0.99975, star_seed);
+    let star_twinkle = 0.68 + 0.32 * sin(u.params.z * 1.7 + star_seed * 91.0);
+    let stars = star_shape * star_twinkle * night * smoothstep(0.0, 0.18, direction.y);
+    sky_color += vec3<f32>(0.68, 0.79, 1.0) * stars * 1.35;
+    let cloud_uv = vec2<f32>(sphere_uv.x * 4.8 + u.params.z * 0.0012, sphere_uv.y * 13.0);
+    let cloud_broad = noise2(cloud_uv);
+    let cloud_detail = noise2(cloud_uv * 2.7 + vec2<f32>(7.3, 3.1));
+    let cloud_density = smoothstep(0.53, 0.77, cloud_broad * 0.72 + cloud_detail * 0.28);
+    let cloud_presence = cloud_density * smoothstep(-0.04, 0.22, direction.y) * 0.42;
+    let cloud_day = vec3<f32>(0.91, 0.95, 0.98);
+    let cloud_night = vec3<f32>(0.08, 0.12, 0.20);
+    sky_color = mix(sky_color, mix(cloud_night, cloud_day, daylight), cloud_presence);
+    return vec4<f32>(sky_color, 1.0);
+}
+"#;
+
 const SNOW_COMPUTE: &str = r#"
 struct Stamp {
     position: vec2<f32>,
@@ -1187,9 +1324,13 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let p = input.world_position.xz;
     let grain = snow_grain(p);
     let normal = detail_normal(p, normalize(input.normal), grain);
-    let sun = normalize(vec3<f32>(-0.38, 0.84, -0.28));
+    let phase = fract(u.params.z / 600.0 + 0.25);
+    let sun_angle = phase * 6.28318530718;
+    let sun = normalize(vec3<f32>(cos(sun_angle), sin(sun_angle), 0.18));
+    let daylight = smoothstep(-0.15, 0.12, sun.y);
+    let moonlight = (1.0 - daylight) * 0.24;
     let view_direction = normalize(u.camera.xyz - input.world_position);
-    let diffuse = max(dot(normal, sun), 0.0);
+    let diffuse = max(dot(normal, sun), 0.0) * daylight + max(dot(normal, -sun), 0.0) * moonlight;
     let view_distance = distance(input.world_position, u.camera.xyz);
     let depth = max(-input.terrain_height, 0.0);
     let cavity = smoothstep(0.006, 0.22, depth);
@@ -1216,7 +1357,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         lit += vec3<f32>(0.78, 0.86, 1.0) * beam * (0.62 + flashlight_diffuse * 0.32);
     }
     let fog = smoothstep(u.params.x * 0.32, u.params.x, view_distance);
-    let fog_color = vec3<f32>(0.72, 0.82, 0.89);
+    let fog_color = mix(vec3<f32>(0.035, 0.055, 0.095), vec3<f32>(0.72, 0.82, 0.89), daylight);
     return vec4<f32>(mix(lit, fog_color, fog), 1.0);
 }
 "#;
@@ -1414,6 +1555,7 @@ mod shader_validation_tests {
     fn every_wgsl_shader_passes_naga_validation() {
         let shaders = [
             (SNOW_COMPUTE, naga::ShaderStage::Compute),
+            (SKY_SHADER, naga::ShaderStage::Vertex),
             (TERRAIN_SHADER, naga::ShaderStage::Vertex),
             (OBJECT_SHADER, naga::ShaderStage::Vertex),
             (SNOW_PARTICLE_SHADER, naga::ShaderStage::Vertex),
@@ -1422,7 +1564,7 @@ mod shader_validation_tests {
             let module = parse_shader(source);
             assert!(module.entry_points.iter().any(|entry| entry.stage == stage));
         }
-        for source in [TERRAIN_SHADER, OBJECT_SHADER, SNOW_PARTICLE_SHADER] {
+        for source in [SKY_SHADER, TERRAIN_SHADER, OBJECT_SHADER, SNOW_PARTICLE_SHADER] {
             let module = parse_shader(source);
             assert!(module.entry_points.iter().any(|entry| entry.stage == naga::ShaderStage::Fragment));
         }
@@ -1647,6 +1789,10 @@ mod shader_validation_tests {
                 ],
             });
 
+            let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Test Atmospheric Sky Shader"),
+                source: wgpu::ShaderSource::Wgsl(SKY_SHADER.into()),
+            });
             let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Test Snow Compute Shader"),
                 source: wgpu::ShaderSource::Wgsl(SNOW_COMPUTE.into()),
@@ -1663,11 +1809,41 @@ mod shader_validation_tests {
                 label: Some("Test Snow Particle Shader"),
                 source: wgpu::ShaderSource::Wgsl(SNOW_PARTICLE_SHADER.into()),
             });
+            ensure_shader_compiled(&sky_shader, "Тестовый шейдер неба").await.unwrap();
             ensure_shader_compiled(&compute_shader, "Тестовый вычислительный шейдер").await.unwrap();
             ensure_shader_compiled(&terrain_shader, "Тестовый шейдер поверхности").await.unwrap();
             ensure_shader_compiled(&object_shader, "Тестовый шейдер объектов").await.unwrap();
             ensure_shader_compiled(&snow_shader, "Тестовый шейдер частиц").await.unwrap();
 
+            let _sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Test Atmospheric Sky Pipeline"),
+                layout: Some(&scene_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &sky_shader,
+                    entry_point: "vs_main",
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &sky_shader,
+                    entry_point: "fs_main",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(Renderer::depth_state(false)),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
             let compute_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Test Compute Pipeline Layout"),
                 bind_group_layouts: &[&compute_layout],
