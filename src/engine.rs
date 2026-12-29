@@ -13,26 +13,19 @@ pub fn snow_surface_height(x: f32, z: f32) -> f32 {
 }
 
 pub fn snow_collision_height(x: f32, z: f32) -> f32 {
-    let radius = 0.22;
-    let diagonal = radius * 0.70710677;
-    [
-        (0.0, 0.0),
-        (radius, 0.0),
-        (-radius, 0.0),
-        (0.0, radius),
-        (0.0, -radius),
-        (diagonal, diagonal),
-        (-diagonal, diagonal),
-        (diagonal, -diagonal),
-        (-diagonal, -diagonal),
-    ]
-    .into_iter()
-    .map(|(dx, dz)| snow_surface_height(x + dx, z + dz))
-    .fold(f32::NEG_INFINITY, f32::max)
+    let mut height = snow_surface_height(x, z);
+    for index in 0..16 {
+        let angle = index as f32 * std::f32::consts::TAU / 16.0;
+        let direction = Vec2::new(angle.cos(), angle.sin());
+        height = height.max(snow_surface_height(x + direction.x * 0.14, z + direction.y * 0.14));
+        height = height.max(snow_surface_height(x + direction.x * 0.27, z + direction.y * 0.27));
+    }
+    height + 0.035
 }
 
 fn terrain_hash(p: Vec2) -> f32 {
-    let mut q = Vec3::new(p.x * 0.1031, p.y * 0.1030, p.x * 0.0973).fract();
+    let raw = Vec3::new(p.x * 0.1031, p.y * 0.1030, p.x * 0.0973);
+    let mut q = raw - raw.floor();
     let dot = q.dot(Vec3::new(q.y + 33.33, q.z + 33.33, q.x + 33.33));
     q += Vec3::splat(dot);
     ((q.x + q.y) * q.z).fract()
@@ -73,6 +66,22 @@ mod terrain_tests {
                 assert!(support.is_finite());
                 assert!(support + 0.0001 >= center);
                 assert!(support - center < 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_hash_matches_wgsl_fraction_for_negative_coordinates() {
+        for x in -200..200 {
+            for y in -200..200 {
+                let p = Vec2::new(x as f32 * 0.137, y as f32 * 0.173);
+                let raw = Vec3::new(p.x * 0.1031, p.y * 0.1030, p.x * 0.0973);
+                let q = raw - raw.floor();
+                let mut q = q;
+                let dot = q.dot(Vec3::new(q.y + 33.33, q.z + 33.33, q.x + 33.33));
+                q += Vec3::splat(dot);
+                let expected = ((q.x + q.y) * q.z).fract();
+                assert!((terrain_hash(p) - expected).abs() < 0.000001);
             }
         }
     }
