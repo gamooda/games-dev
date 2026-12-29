@@ -1464,7 +1464,7 @@ fn detail_normal(p: vec2<f32>, base: vec3<f32>, grain: f32) -> vec3<f32> {
 fn vs_main(input: VertexInput) -> VertexOutput {
     let world_xz = input.position + u.world.xy;
     let h = deformation_at(world_xz);
-    let step = TERRAIN_RENDER_SIZE / 639.0;
+    let step = 220.0 / 639.0;
     let left = surface_height(world_xz - vec2<f32>(step, 0.0));
     let right = surface_height(world_xz + vec2<f32>(step, 0.0));
     let down = surface_height(world_xz - vec2<f32>(0.0, step));
