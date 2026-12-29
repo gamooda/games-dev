@@ -4,6 +4,7 @@ use anyhow::{anyhow, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use egui::{Align2, Color32, Id, LayerId, Order, Stroke};
 use glam::{Mat4, Vec3};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 use wgpu::util::DeviceExt;
@@ -11,7 +12,9 @@ use winit::event::WindowEvent;
 use winit::window::Window;
 
 const GRID: u32 = 512;
-const STAMP_COUNT: usize = 16;
+const STAMP_COUNT: usize = 32;
+const SNOW_PARTICLE_COUNT: u32 = 820;
+const TERRAIN_CELL_SIZE: f32 = WORLD_SIZE / (GRID - 1) as f32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -21,6 +24,7 @@ struct SceneUniform {
     forward: [f32; 4],
     params: [f32; 4],
     sky: [f32; 4],
+    world: [f32; 4],
 }
 
 #[repr(C)]
@@ -38,6 +42,10 @@ struct ComputeUniform {
     world_size: f32,
     decay: f32,
     padding: f32,
+    origin: [f32; 2],
+    ring: [u32; 2],
+    shift: [i32; 2],
+    padding2: [u32; 2],
 }
 
 #[repr(C)]
@@ -87,6 +95,12 @@ pub struct Renderer {
     snow_pipeline: wgpu::RenderPipeline,
     start_time: Instant,
     last_footprints: Vec<Footprint>,
+    terrain_center: [f32; 2],
+    ring_offset: [u32; 2],
+    time_adjustment: f32,
+    snow_particle_cycles: HashMap<(i64, i64), i64>,
+    snow_impact_queue: VecDeque<StampGpu>,
+    snow_window_cell: Option<(i64, i64)>,
 }
 
 impl Renderer {
@@ -198,6 +212,10 @@ impl Renderer {
                 world_size: WORLD_SIZE,
                 decay: 0.9996,
                 padding: 0.0,
+                origin: [-40.0, -40.0],
+                ring: [0, 0],
+                shift: [0, 0],
+                padding2: [0, 0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -557,6 +575,12 @@ impl Renderer {
             snow_pipeline,
             start_time: Instant::now(),
             last_footprints: Vec::new(),
+            terrain_center: [0.0, 0.0],
+            ring_offset: [0, 0],
+            time_adjustment: 0.0,
+            snow_particle_cycles: HashMap::new(),
+            snow_impact_queue: VecDeque::with_capacity(256),
+            snow_window_cell: None,
         })
     }
 
@@ -589,6 +613,13 @@ impl Renderer {
     }
 
     pub fn handle_window_event(&mut self, window: &Window, event: &WindowEvent) {
+        if let WindowEvent::MouseWheel { delta, .. } = event {
+            let adjustment = match delta {
+                winit::event::MouseScrollDelta::LineDelta(_, amount) => *amount * 45.0,
+                winit::event::MouseScrollDelta::PixelDelta(position) => position.y as f32 * 0.12,
+            };
+            self.time_adjustment = (self.time_adjustment + adjustment).rem_euclid(600.0);
+        }
         let _ = self.egui_state.on_window_event(window, event);
     }
 
@@ -621,21 +652,41 @@ impl Renderer {
             settings.render_distance.max(25.0),
         );
         let view = Mat4::look_at_rh(camera, camera + forward, Vec3::Y);
+        let time = self.start_time.elapsed().as_secs_f32() + self.time_adjustment;
+        let terrain_center = [
+            (world.player.position.x / TERRAIN_CELL_SIZE).round() * TERRAIN_CELL_SIZE,
+            (world.player.position.z / TERRAIN_CELL_SIZE).round() * TERRAIN_CELL_SIZE,
+        ];
+        let shift = [
+            ((terrain_center[0] - self.terrain_center[0]) / TERRAIN_CELL_SIZE).round() as i32,
+            ((terrain_center[1] - self.terrain_center[1]) / TERRAIN_CELL_SIZE).round() as i32,
+        ];
+        self.ring_offset[0] = (self.ring_offset[0] as i32 + shift[0]).rem_euclid(GRID as i32) as u32;
+        self.ring_offset[1] = (self.ring_offset[1] as i32 + shift[1]).rem_euclid(GRID as i32) as u32;
+        self.terrain_center = terrain_center;
+        let terrain_origin = [terrain_center[0] - WORLD_SIZE * 0.5, terrain_center[1] - WORLD_SIZE * 0.5];
+        let seed_value = (world.terrain_seed & 0xffff) as f32 * 0.001;
         let uniform = SceneUniform {
             view_projection: (projection * view).to_cols_array_2d(),
             camera: [camera.x, camera.y, camera.z, 1.0],
             forward: [forward.x, forward.y, forward.z, 0.0],
+            params: [
+                settings.render_distance,
+                if world.player.flashlight { 1.0 } else { 0.0 },
+                time,
+                seed_value,
+            ],
             sky: [
                 self.config.width as f32,
                 self.config.height as f32,
                 (settings.fov.to_radians() * 0.5).tan(),
                 0.0,
             ],
-            params: [
-                settings.render_distance,
-                if world.player.flashlight { 1.0 } else { 0.0 },
-                self.start_time.elapsed().as_secs_f32(),
-                settings.snow_quality,
+            world: [
+                terrain_center[0],
+                terrain_center[1],
+                self.ring_offset[0] as f32,
+                self.ring_offset[1] as f32,
             ],
         };
         self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -643,17 +694,30 @@ impl Renderer {
         let current_footprints = world.footprints().collect::<Vec<_>>();
         let new_footprints = newly_added_footprints(&self.last_footprints, &current_footprints);
         let mut stamps = [StampGpu::zeroed(); STAMP_COUNT];
-        for (index, footprint) in new_footprints.iter().copied().take(STAMP_COUNT).enumerate() {
-            stamps[index] = to_gpu_stamp(footprint);
+        let mut stamp_count = 0usize;
+        for footprint in new_footprints.iter().copied().take(STAMP_COUNT / 2) {
+            stamps[stamp_count] = to_gpu_stamp(footprint);
+            stamp_count += 1;
         }
-        let stamp_count = new_footprints.len().min(STAMP_COUNT) as u32;
         self.last_footprints = current_footprints;
+        self.collect_snowfall_impacts(time, camera.x, camera.z, world.terrain_seed);
+        while stamp_count < STAMP_COUNT {
+            let Some(stamp) = self.snow_impact_queue.pop_front() else {
+                break;
+            };
+            stamps[stamp_count] = stamp;
+            stamp_count += 1;
+        }
         self.queue.write_buffer(&self.stamp_buffer, 0, bytemuck::cast_slice(&stamps));
         let compute_uniform = ComputeUniform {
-            count: stamp_count,
+            count: stamp_count as u32,
             world_size: WORLD_SIZE,
-            decay: 0.9996,
+            decay: 0.99994,
             padding: 0.0,
+            origin: terrain_origin,
+            ring: self.ring_offset,
+            shift,
+            padding2: [0, 0],
         };
         self.queue.write_buffer(
             &self.compute_uniform_buffer,
@@ -753,7 +817,7 @@ impl Renderer {
             pass.draw_indexed(0..self.terrain_index_count, 0, 0..1);
 
             pass.set_pipeline(&self.snow_pipeline);
-            let snow_count = (settings.snow_quality.clamp(0.1, 1.0) * 820.0) as u32;
+            let snow_count = (settings.snow_quality.clamp(0.1, 1.0) * SNOW_PARTICLE_COUNT as f32) as u32;
             pass.draw(0..snow_count * 6, 0..1);
         }
 
@@ -796,6 +860,7 @@ struct UiState<'a> {
     settings: &'a mut Settings,
     flashlight: bool,
     position: Vec3,
+    time_of_day: f32,
 }
 
 fn draw_ui(ctx: &egui::Context, state: &mut UiState<'_>) {
@@ -847,6 +912,8 @@ fn draw_ui(ctx: &egui::Context, state: &mut UiState<'_>) {
                         ui.label(egui::RichText::new("FROSTFALL").strong().color(Color32::from_rgb(240, 244, 247)));
                         ui.label(if state.flashlight { "ФОНАРИК: ВКЛ" } else { "ФОНАРИК: ВЫКЛ" });
                         ui.label(format!("ПОЗИЦИЯ: {:.1} / {:.1}", state.position.x, state.position.z));
+                        let minute = ((state.time_of_day / 600.0 * 1440.0 + 720.0) as u32) % 1440;
+                        ui.label(format!("ВРЕМЯ: {:02}:{:02}  •  КОЛЁСИКО", minute / 60, minute % 60));
                     });
             });
         return;
@@ -960,6 +1027,60 @@ async fn ensure_shader_compiled(shader: &wgpu::ShaderModule, label: &str) -> Res
         Ok(())
     } else {
         Err(anyhow!("{label}: {}", errors.join("\\n")))
+    }
+}
+
+fn hash21_cpu(x: f32, y: f32) -> f32 {
+    let mut q = Vec3::new(x * 0.1031, y * 0.1030, x * 0.0973);
+    q = q - q.floor();
+    q += Vec3::splat(q.dot(Vec3::new(q.y + 33.33, q.z + 33.33, q.x + 33.33)));
+    ((q.x + q.y) * q.z).fract()
+}
+
+fn snowflake_cell_position(cell_x: i64, cell_z: i64, seed: u32, time: f32) -> ([f32; 2], f32, i64) {
+    let seed_value = (seed & 0xffff) as f32 * 0.001;
+    let x = cell_x as f32;
+    let z = cell_z as f32;
+    let cell_seed = hash21_cpu(x + seed_value * 0.17, z - seed_value * 0.13);
+    let jitter_x = hash21_cpu(x + 17.3 + seed_value, z + 4.1) * 1.8;
+    let jitter_z = hash21_cpu(x + 3.7, z + 29.1 + seed_value) * 1.8;
+    let speed = 0.025 + cell_seed * 0.014;
+    let phase = time * speed + hash21_cpu(x + 71.0, z + 19.0);
+    let cycle = phase.floor() as i64;
+    let fall = phase.fract();
+    let wind_x = (time * 0.12 + cell_seed * 9.0).sin() * 0.45 * fall;
+    let wind_z = (time * 0.09 + cell_seed * 13.0).cos() * 0.32 * fall;
+    ([x * 2.0 + jitter_x + wind_x, z * 2.0 + jitter_z + wind_z], fall, cycle)
+}
+
+impl Renderer {
+    fn collect_snowfall_impacts(&mut self, time: f32, camera_x: f32, camera_z: f32, seed: u32) {
+        let center_x = (camera_x / 2.0).floor() as i64;
+        let center_z = (camera_z / 2.0).floor() as i64;
+        if self.snow_window_cell != Some((center_x, center_z)) {
+            self.snow_window_cell = Some((center_x, center_z));
+        }
+        for index in 0..SNOW_PARTICLE_COUNT {
+            let cell_x = center_x + (index % 32) as i64 - 16;
+            let cell_z = center_z + (index / 32) as i64 - 13;
+            let key = (cell_x, cell_z);
+            let (position, _, cycle) = snowflake_cell_position(cell_x, cell_z, seed, time);
+            let previous = self.snow_particle_cycles.insert(key, cycle);
+            if previous.map(|value| cycle > value).unwrap_or(false) {
+                if self.snow_impact_queue.len() < 512 {
+                    self.snow_impact_queue.push_back(StampGpu {
+                        position,
+                        radius: 0.135,
+                        strength: -0.0045,
+                    });
+                }
+            }
+        }
+        if self.snow_particle_cycles.len() > 1600 {
+            self.snow_particle_cycles.retain(|(x, z), _| {
+                (x - center_x).abs() < 30 && (z - center_z).abs() < 30
+            });
+        }
     }
 }
 
