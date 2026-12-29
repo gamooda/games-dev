@@ -10,7 +10,7 @@ use wgpu::util::DeviceExt;
 use winit::event::WindowEvent;
 use winit::window::Window;
 
-const GRID: u32 = 128;
+const GRID: u32 = 256;
 const STAMP_COUNT: usize = 16;
 
 #[repr(C)]
@@ -702,16 +702,6 @@ impl Renderer {
             pass.set_index_buffer(self.terrain_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.terrain_index_count, 0, 0..1);
 
-            pass.set_pipeline(&self.object_pipeline);
-            pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            pass.set_vertex_buffer(0, self.cube_vertex_buffer.slice(..));
-            pass.draw(0..self.cube_vertex_count, 0..self.cube_instance_count);
-            pass.set_vertex_buffer(0, self.pine_vertex_buffer.slice(..));
-            pass.draw(
-                0..self.pine_vertex_count,
-                self.cube_instance_count..self.cube_instance_count + self.pine_instance_count,
-            );
-
             pass.set_pipeline(&self.snow_pipeline);
             let snow_count = (settings.snow_quality.clamp(0.1, 1.0) * 820.0) as u32;
             pass.draw(0..snow_count * 6, 0..1);
@@ -1032,40 +1022,7 @@ fn build_pine() -> Vec<MeshVertex> {
 }
 
 fn build_instances() -> (Vec<Instance>, u32, u32) {
-    let mut cubes = Vec::new();
-    let mut pines = Vec::new();
-    let mut add_cube = |position: [f32; 3], scale: [f32; 3], color: [f32; 4]| {
-        cubes.push(Instance { position, scale, color });
-    };
-    let ground = GROUND_Y;
-
-    add_cube([-11.0, ground + 1.8, -10.0], [7.6, 3.6, 6.0], [0.34, 0.29, 0.23, 1.0]);
-    add_cube([-11.0, ground + 3.9, -10.0], [8.0, 0.65, 6.4], [0.24, 0.27, 0.29, 1.0]);
-    add_cube([-12.7, ground + 1.4, -6.92], [1.3, 1.3, 0.08], [0.18, 0.32, 0.39, 1.0]);
-    add_cube([-9.3, ground + 1.4, -6.92], [1.3, 1.3, 0.08], [0.18, 0.32, 0.39, 1.0]);
-    add_cube([-11.0, ground + 0.8, -6.87], [1.0, 1.6, 0.12], [0.18, 0.16, 0.14, 1.0]);
-
-    add_cube([13.0, ground + 1.7, -16.0], [8.0, 3.4, 6.0], [0.39, 0.42, 0.43, 1.0]);
-    add_cube([13.0, ground + 3.55, -16.0], [8.5, 0.35, 6.5], [0.28, 0.32, 0.34, 1.0]);
-    add_cube([21.0, ground + 1.2, 8.0], [5.0, 2.4, 5.0], [0.3, 0.34, 0.36, 1.0]);
-
-    for (x, z) in [(-25.0, -20.0), (-30.0, -7.0), (-24.0, 8.0), (-28.0, 25.0), (-17.0, 30.0), (0.0, 31.0), (18.0, 29.0), (30.0, 24.0), (31.0, 4.0), (29.0, -16.0), (25.0, -30.0), (6.0, -31.0), (-13.0, -29.0), (-35.0, 0.0), (35.0, -25.0), (35.0, 18.0), (-4.0, -24.0), (8.0, 20.0), (-22.0, 18.0), (24.0, -3.0)] {
-        add_cube([x, ground + 1.1, z], [0.30, 2.2, 0.30], [0.28, 0.14, 0.075, 1.0]);
-        pines.push(Instance {
-            position: [x, ground, z],
-            scale: [3.2, 5.5, 3.2],
-            color: [0.13, 0.27, 0.22, 1.0],
-        });
-    }
-    for (x, z) in [(-7.0, -24.0), (17.0, -25.0), (29.0, 12.0), (-29.0, 12.0)] {
-        add_cube([x, ground + 2.2, z], [0.18, 4.4, 0.18], [0.22, 0.23, 0.23, 1.0]);
-        add_cube([x, ground + 4.35, z], [0.7, 0.22, 0.7], [0.93, 0.89, 0.74, 1.0]);
-    }
-    drop(add_cube);
-    let cube_count = cubes.len() as u32;
-    let pine_count = pines.len() as u32;
-    cubes.extend(pines);
-    (cubes, cube_count, pine_count)
+    (Vec::new(), 0, 0)
 }
 
 const SNOW_COMPUTE: &str = r#"
@@ -1086,22 +1043,22 @@ struct Controls {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= 128u || id.y >= 128u) {
+    if (id.x >= 256u || id.y >= 256u) {
         return;
     }
-    let index = id.y * 128u + id.x;
-    let uv = vec2<f32>(f32(id.x), f32(id.y)) / 127.0;
+    let index = id.y * 256u + id.x;
+    let uv = vec2<f32>(f32(id.x), f32(id.y)) / 255.0;
     let world = (uv - vec2<f32>(0.5)) * controls.world_size;
     var height = heights[index] * controls.decay;
     for (var i = 0u; i < controls.count; i = i + 1u) {
         let stamp = stamps[i];
         let distance = distance(world, stamp.position);
         let normalized_distance = distance / max(stamp.radius, 0.001);
-        let core = exp(-normalized_distance * normalized_distance * 14.0);
-        let rim_delta = (normalized_distance - 0.82) * 8.5;
+        let core = exp(-normalized_distance * normalized_distance * 7.5);
+        let rim_delta = (normalized_distance - 1.02) * 5.2;
         let rim = exp(-rim_delta * rim_delta);
-        let influence = stamp.strength * (0.105 * rim - 0.43 * core);
-        height = clamp(height + influence, -0.58, 0.24);
+        let influence = stamp.strength * (0.105 * rim - 0.235 * core);
+        height = clamp(height + influence, -0.34, 0.18);
     }
     heights[index] = height;
 }
@@ -1127,7 +1084,7 @@ struct VertexOutput {
     @location(3) edge_slope: f32,
 }
 fn sample_height(x: i32, y: i32) -> f32 {
-    return heights[u32(clamp(y, 0, 127) * 128 + clamp(x, 0, 127))];
+    return heights[u32(clamp(y, 0, 255) * 256 + clamp(x, 0, 255))];
 }
 fn hash21(p: vec2<f32>) -> f32 {
     var q = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
@@ -1143,6 +1100,17 @@ fn value_noise(p: vec2<f32>) -> f32 {
     let c = hash21(cell + vec2<f32>(0.0, 1.0));
     let d = hash21(cell + vec2<f32>(1.0, 1.0));
     return mix(mix(a, b, blend.x), mix(c, d, blend.x), blend.y);
+}
+fn terrain_base(p: vec2<f32>) -> f32 {
+    let broad = value_noise(p * 0.075);
+    let rotated = vec2<f32>(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8);
+    let middle = value_noise(rotated * 0.19 + vec2<f32>(13.7, 4.2));
+    let fine = value_noise(vec2<f32>(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36) * 0.38 + vec2<f32>(5.1, 17.3));
+    return (broad - 0.5) * 2.8 + (middle - 0.5) * 0.72 + (fine - 0.5) * 0.18;
+}
+fn surface_height(x: i32, y: i32) -> f32 {
+    let p = vec2<f32>(f32(x), f32(y)) / 255.0 * 80.0 - vec2<f32>(40.0);
+    return terrain_base(p) + sample_height(x, y);
 }
 fn snow_fbm(p: vec2<f32>) -> f32 {
     var q = p * 1.18;
@@ -1172,16 +1140,16 @@ fn detail_normal(p: vec2<f32>, base: vec3<f32>, grain: f32) -> vec3<f32> {
 }
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
-    let grid = vec2<i32>(round((input.position + vec2<f32>(40.0)) / 80.0 * 127.0));
-    let x = clamp(grid.x, 0, 127);
-    let y = clamp(grid.y, 0, 127);
+    let grid = vec2<i32>(round((input.position + vec2<f32>(40.0)) / 80.0 * 255.0));
+    let x = clamp(grid.x, 0, 255);
+    let y = clamp(grid.y, 0, 255);
     let h = sample_height(x, y);
-    let left = sample_height(x - 1, y);
-    let right = sample_height(x + 1, y);
-    let down = sample_height(x, y - 1);
-    let up = sample_height(x, y + 1);
-    let normal = normalize(vec3<f32>(left - right, 1.2, down - up));
-    let world = vec3<f32>(input.position.x, -1.4 + h, input.position.y);
+    let left = surface_height(x - 1, y);
+    let right = surface_height(x + 1, y);
+    let down = surface_height(x, y - 1);
+    let up = surface_height(x, y + 1);
+    let normal = normalize(vec3<f32>(left - right, 0.62745, down - up));
+    let world = vec3<f32>(input.position.x, -1.4 + terrain_base(input.position) + h, input.position.y);
     var output: VertexOutput;
     output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
     output.world_position = world;
