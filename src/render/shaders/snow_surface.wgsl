@@ -57,7 +57,7 @@ fn terrain_base(p: vec2<f32>) -> f32 {
     let fine = value_noise(fine_rotated * 0.22 + vec2<f32>(5.1, 17.3) + seed_offset * 2.8);
     let detail_rotated = vec2<f32>(p.x * 0.6 + p.y * 0.8, -p.x * 0.8 + p.y * 0.6);
     let detail = value_noise(detail_rotated * 0.68 + vec2<f32>(29.4, 11.8) + seed_offset * 3.7);
-    return -1.4
+    return 0.0
         + (continent - 0.5) * 5.8
         + (regional - 0.5) * 2.8
         + (ridge - 0.38) * mountain_mask * 4.2
