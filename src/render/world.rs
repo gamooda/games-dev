@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
-pub(super) const GRID: u32 = 640;
+pub(super) const GRID: u32 = 384;
 pub(super) const TERRAIN_RENDER_SIZE: f32 = 220.0;
 
 #[repr(C)]

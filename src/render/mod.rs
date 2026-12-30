@@ -10,6 +10,7 @@ use wgpu::util::DeviceExt;
 use winit::event::WindowEvent;
 use winit::window::Window;
 
+mod material;
 mod snow;
 mod ui;
 mod world;
@@ -17,6 +18,7 @@ mod world;
 mod validation;
 
 pub use ui::{MenuAction, MenuModel, MenuScreen};
+use material::SnowMaterial;
 use snow::{newly_added_footprints, to_gpu_stamp, ComputeUniform, SnowGpu, SnowState, StampGpu, MAP_GRID, SNOW_PARTICLE_COUNT, STAMP_COUNT};
 use ui::{draw_ui, UiState};
 use world::{build_cube, build_instances, build_pine, build_terrain_indices, build_terrain_vertices, Instance, MeshVertex, GRID, TERRAIN_RENDER_SIZE};
@@ -46,6 +48,7 @@ pub struct Renderer {
     uniform_buffer: wgpu::Buffer,
     scene_bind_group: wgpu::BindGroup,
     snow_gpu: SnowGpu,
+    _snow_material: SnowMaterial,
     sky_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_vertex_buffer: wgpu::Buffer,
@@ -65,6 +68,8 @@ pub struct Renderer {
     ring_offset: [u32; 2],
     time_adjustment: f32,
     snow_state: SnowState,
+    snow_compute_frame: u32,
+    last_snow_compute: Instant,
     thumbnail_textures: HashMap<String, egui::TextureHandle>,
 }
 
@@ -159,6 +164,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let snow_gpu = SnowGpu::new(&device).await?;
+        let snow_material = SnowMaterial::new(&device, &queue)?;
 
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Scene Layout"),
@@ -183,6 +189,32 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -196,6 +228,18 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: snow_gpu.height_buffer.as_entire_binding()
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&snow_material.albedo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&snow_material.normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&snow_material.sampler),
                 },
             ],
         });
@@ -422,6 +466,7 @@ impl Renderer {
             uniform_buffer,
             scene_bind_group,
             snow_gpu,
+            _snow_material: snow_material,
             sky_pipeline,
             terrain_pipeline,
             terrain_vertex_buffer,
@@ -441,6 +486,8 @@ impl Renderer {
             ring_offset: [0, 0],
             time_adjustment: 0.0,
             snow_state: SnowState::new(),
+            snow_compute_frame: 0,
+            last_snow_compute: Instant::now(),
             thumbnail_textures: HashMap::new(),
         })
     }
@@ -567,22 +614,28 @@ impl Renderer {
             stamps[stamp_count] = stamp;
             stamp_count += 1;
         }
-        self.queue.write_buffer(&self.snow_gpu.stamp_buffer, 0, bytemuck::cast_slice(&stamps));
-        let compute_uniform = ComputeUniform {
-            count: stamp_count as u32,
-            world_size: WORLD_SIZE,
-            decay: 0.99994,
-            padding: 0.0,
-            origin: terrain_origin,
-            ring: self.ring_offset,
-            shift,
-            padding2: [0, 0],
-        };
-        self.queue.write_buffer(
-            &self.snow_gpu.compute_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&compute_uniform),
-        );
+        let dispatch_snow = shift != [0, 0] || stamp_count > 0 || self.snow_compute_frame % 4 == 0;
+        self.snow_compute_frame = self.snow_compute_frame.wrapping_add(1);
+        if dispatch_snow {
+            self.queue.write_buffer(&self.snow_gpu.stamp_buffer, 0, bytemuck::cast_slice(&stamps));
+            let elapsed_frames = self.last_snow_compute.elapsed().as_secs_f32() * 60.0;
+            let compute_uniform = ComputeUniform {
+                count: stamp_count as u32,
+                world_size: WORLD_SIZE,
+                decay: 0.99994f32.powf(elapsed_frames.min(600.0)),
+                padding: 0.0,
+                origin: terrain_origin,
+                ring: self.ring_offset,
+                shift,
+                padding2: [0, 0],
+            };
+            self.queue.write_buffer(
+                &self.snow_gpu.compute_uniform_buffer,
+                0,
+                bytemuck::bytes_of(&compute_uniform),
+            );
+            self.last_snow_compute = Instant::now();
+        }
 
         for save in &menu.worlds {
             let Some(path) = save.screenshot.as_ref() else {
@@ -639,7 +692,7 @@ impl Renderer {
             label: Some("Frame Encoder"),
         });
 
-        {
+        if dispatch_snow {
             let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("GPU Snow Deformation"),
                 timestamp_writes: None,

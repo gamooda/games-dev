@@ -71,7 +71,17 @@ mod shader_validation_tests {
         compute_bindings.sort_unstable();
         assert_eq!(compute_bindings, vec![(0, 0), (0, 1), (0, 2)]);
 
-        for source in [TERRAIN_SHADER, OBJECT_SHADER, SNOW_PARTICLE_SHADER] {
+        let terrain = parse_shader(TERRAIN_SHADER);
+        let mut terrain_bindings = terrain
+            .global_variables
+            .iter()
+            .filter_map(|(_, variable)| variable.binding.as_ref())
+            .map(|binding| (binding.group, binding.binding))
+            .collect::<Vec<_>>();
+        terrain_bindings.sort_unstable();
+        assert_eq!(terrain_bindings, vec![(0, 0), (0, 1), (0, 2), (0, 3), (0, 4)]);
+
+        for source in [OBJECT_SHADER, SNOW_PARTICLE_SHADER] {
             let module = parse_shader(source);
             let mut bindings = module
                 .global_variables
@@ -159,7 +169,7 @@ mod shader_validation_tests {
                     .await
                     .expect("Не найден аппаратный или программный wgpu-адаптер для проверки GPU")
             };
-            let (device, _queue) = adapter
+            let (device, queue) = adapter
                 .request_device(
                     &wgpu::DeviceDescriptor {
                         label: Some("Frostfall GPU Validation Test"),
@@ -183,6 +193,7 @@ mod shader_validation_tests {
             device.push_error_scope(wgpu::ErrorFilter::Validation);
 
             let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let snow_material = SnowMaterial::new(&device, &queue).unwrap();
             let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Test Scene Uniform"),
                 contents: bytemuck::bytes_of(&SceneUniform::zeroed()),
@@ -238,6 +249,32 @@ mod shader_validation_tests {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
                 ],
             });
             let _scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -251,6 +288,18 @@ mod shader_validation_tests {
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: height_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&snow_material.albedo_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&snow_material.normal_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&snow_material.sampler),
                     },
                 ],
             });

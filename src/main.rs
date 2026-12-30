@@ -12,9 +12,9 @@ use engine::{GameEvent, GameWorld, Settings, WorldSave};
 use render::{MenuAction, MenuModel, MenuScreen, Renderer};
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, ElementState, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
@@ -31,6 +31,10 @@ struct App {
     exit_requested: bool,
     last_update: Instant,
     accumulator: f32,
+    window_focused: bool,
+    cursor_captured: bool,
+    capture_pending: bool,
+    last_capture_attempt: Instant,
 }
 
 impl App {
@@ -53,18 +57,42 @@ impl App {
             exit_requested: false,
             last_update: Instant::now(),
             accumulator: 0.0,
+            window_focused: false,
+            cursor_captured: false,
+            capture_pending: false,
+            last_capture_attempt: Instant::now(),
         }
     }
 
-    fn capture_mouse(&self, capture: bool) {
-        if let Some(window) = &self.window {
-            if capture {
-                let _ = window.set_cursor_grab(CursorGrabMode::Locked)
-                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+    fn capture_mouse(&mut self, capture: bool) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        if !capture {
+            self.capture_pending = false;
+            self.cursor_captured = false;
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            window.set_cursor_visible(true);
+            return;
+        }
+        if !self.window_focused || self.menu.screen != MenuScreen::InGame {
+            self.capture_pending = self.menu.screen == MenuScreen::InGame;
+            return;
+        }
+        self.last_capture_attempt = Instant::now();
+        let result = window.set_cursor_grab(CursorGrabMode::Locked)
+            .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+        match result {
+            Ok(()) => {
+                self.cursor_captured = true;
+                self.capture_pending = false;
                 window.set_cursor_visible(false);
-            } else {
-                let _ = window.set_cursor_grab(CursorGrabMode::None);
+            }
+            Err(error) => {
+                self.cursor_captured = false;
+                self.capture_pending = true;
                 window.set_cursor_visible(true);
+                diagnostics::log_error("Не удалось захватить курсор", &format!("{error}"));
             }
         }
     }
@@ -258,6 +286,7 @@ impl ApplicationHandler for App {
             Ok(renderer) => {
                 self.renderer = Some(renderer);
                 self.window = Some(window);
+                self.window_focused = true;
                 self.capture_mouse(false);
                 self.last_update = Instant::now();
             }
@@ -285,8 +314,22 @@ impl ApplicationHandler for App {
                     renderer.resize(size.width, size.height);
                 }
             }
-            WindowEvent::Focused(false) => self.capture_mouse(false),
-            WindowEvent::Focused(true) if self.menu.screen == MenuScreen::InGame => self.capture_mouse(true),
+            WindowEvent::Focused(false) => {
+                self.window_focused = false;
+                self.keys.clear();
+                self.capture_mouse(false);
+            }
+            WindowEvent::Focused(true) => {
+                self.window_focused = true;
+                if self.menu.screen == MenuScreen::InGame {
+                    self.capture_mouse(true);
+                }
+            }
+            WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Pressed, .. }
+                if self.menu.screen == MenuScreen::InGame && !self.cursor_captured =>
+            {
+                self.capture_mouse(true);
+            }
             WindowEvent::KeyboardInput { event, .. } => self.key_event(event),
             WindowEvent::RedrawRequested => self.render(event_loop),
             _ => {}
@@ -299,7 +342,7 @@ impl ApplicationHandler for App {
         _device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
-        if self.menu.screen != MenuScreen::InGame {
+        if self.menu.screen != MenuScreen::InGame || !self.window_focused || !self.cursor_captured {
             return;
         }
         if let DeviceEvent::MouseMotion { delta } = event {
@@ -317,6 +360,12 @@ impl ApplicationHandler for App {
         while self.accumulator >= fixed_step {
             self.update(fixed_step);
             self.accumulator -= fixed_step;
+        }
+        if self.capture_pending
+            && self.window_focused
+            && now.duration_since(self.last_capture_attempt) >= Duration::from_millis(250)
+        {
+            self.capture_mouse(true);
         }
         if let Some(window) = &self.window {
             window.request_redraw();

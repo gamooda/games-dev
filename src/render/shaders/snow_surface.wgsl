@@ -8,6 +8,10 @@ struct Uniforms {
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> heights: array<f32>;
+@group(0) @binding(2) var snow_albedo: texture_2d<f32>;
+@group(0) @binding(3) var snow_normal_map: texture_2d<f32>;
+@group(0) @binding(4) var snow_sampler: sampler;
+
 struct VertexInput {
     @location(0) position: vec2<f32>,
 }
@@ -15,7 +19,6 @@ struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) world_position: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) terrain_height: f32,
 }
 fn ring_index(x: i32, y: i32) -> u32 {
     let px = (u32(clamp(x, 0, 1023)) + u32(u.world.z)) % 1024u;
@@ -54,7 +57,7 @@ fn terrain_base(p: vec2<f32>) -> f32 {
     let lowland_mask = (1.0 - mountain_mask) * (1.0 - smoothstep(0.40, 0.72, regional));
     let fine_rotated = vec2<f32>(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36);
     let fine = value_noise(fine_rotated * 0.22 + vec2<f32>(5.1, 17.3) + seed_offset * 2.8);
-    return 0.0
+    return -1.4
         + (continent - 0.5) * 5.8
         + (regional - 0.5) * 2.8
         + (ridge - 0.38) * mountain_mask * 4.2
@@ -77,54 +80,38 @@ fn deformation_at(p: vec2<f32>) -> f32 {
 fn surface_height(p: vec2<f32>) -> f32 {
     return terrain_base(p) + deformation_at(p);
 }
-fn snow_fbm(p: vec2<f32>) -> f32 {
-    var q = p * 1.18;
-    var sum = (value_noise(q) - 0.5) * 0.5;
-    q = vec2<f32>(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * 2.03 + vec2<f32>(17.1, 9.2);
-    sum += (value_noise(q) - 0.5) * 0.25;
-    q = vec2<f32>(q.x * 0.36 + q.y * 0.93, -q.x * 0.93 + q.y * 0.36) * 2.01 + vec2<f32>(11.7, 23.4);
-    sum += (value_noise(q) - 0.5) * 0.125;
-    q = vec2<f32>(q.x * 0.6 + q.y * 0.8, -q.x * 0.8 + q.y * 0.6) * 2.03 + vec2<f32>(31.4, 7.8);
-    sum += (value_noise(q) - 0.5) * 0.0625;
-    return clamp(0.5 + sum * 1.45, 0.0, 1.0);
+fn snow_uv(p: vec2<f32>) -> vec2<f32> {
+    let rotated = vec2<f32>(p.x * 0.8660254 - p.y * 0.5, p.x * 0.5 + p.y * 0.8660254);
+    return rotated * 0.22 + vec2<f32>(u.params.w * 0.73, u.params.w * 0.41);
 }
-fn snow_grain(p: vec2<f32>) -> f32 {
-    let broad = snow_fbm(p);
-    let drift_uv = vec2<f32>(p.x * 0.42 - p.y * 0.91, p.x * 0.91 + p.y * 0.42);
-    let wind_deposit = value_noise(drift_uv * 2.65);
-    let loose_grain = value_noise(p * 13.7);
-    return clamp(broad * 0.72 + wind_deposit * 0.18 + loose_grain * 0.10, 0.0, 1.0);
-}
-fn detail_normal(p: vec2<f32>, base: vec3<f32>, grain: f32) -> vec3<f32> {
-    let delta = 0.035;
-    let grain_x = snow_grain(p + vec2<f32>(delta, 0.0));
-    let grain_z = snow_grain(p + vec2<f32>(0.0, delta));
-    let slope_x = (grain_x - grain) / delta;
-    let slope_z = (grain_z - grain) / delta;
-    return normalize(base + vec3<f32>(-slope_x, 0.0, -slope_z) * 0.042);
+fn mapped_snow_normal(p: vec2<f32>, base_normal: vec3<f32>) -> vec3<f32> {
+    let tangent_sample = textureSample(snow_normal_map, snow_sampler, snow_uv(p)).xyz * 2.0 - vec3<f32>(1.0);
+    let tangent = normalize(vec3<f32>(1.0, 0.0, 0.0) - base_normal * base_normal.x);
+    let bitangent = normalize(cross(tangent, base_normal));
+    return normalize(tangent * tangent_sample.x + bitangent * tangent_sample.y + base_normal * tangent_sample.z);
 }
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
     let world_xz = input.position + u.world.xy;
-    let h = deformation_at(world_xz);
-    let normal_step = 0.68;
+    let normal_step = 0.5744125;
     let center_height = surface_height(world_xz);
     let right_height = surface_height(world_xz + vec2<f32>(normal_step, 0.0));
     let up_height = surface_height(world_xz + vec2<f32>(0.0, normal_step));
     let normal = normalize(vec3<f32>(center_height - right_height, normal_step, center_height - up_height));
-    let world = vec3<f32>(world_xz.x, -1.4 + center_height, world_xz.y);
+    let world = vec3<f32>(world_xz.x, center_height, world_xz.y);
     var output: VertexOutput;
     output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
     output.world_position = world;
     output.normal = normal;
-    output.terrain_height = h;
     return output;
 }
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let p = input.world_position.xz;
-    let grain = snow_grain(p);
-    let normal = detail_normal(p, normalize(input.normal), grain);
+    let uv = snow_uv(p);
+    let texture_color = textureSample(snow_albedo, snow_sampler, uv).rgb;
+    let texture_tint = clamp(texture_color * vec3<f32>(1.55, 1.50, 1.43), vec3<f32>(0.55), vec3<f32>(1.0));
+    let normal = mapped_snow_normal(p, normalize(input.normal));
     let phase = fract(u.params.z / 600.0 + 0.25);
     let sun_angle = phase * 6.28318530718;
     let sun = normalize(vec3<f32>(cos(sun_angle), sin(sun_angle), 0.18));
@@ -132,31 +119,15 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let moonlight = (1.0 - daylight) * 0.24;
     let view_direction = normalize(u.camera.xyz - input.world_position);
     let diffuse = max(dot(normal, sun), 0.0) * daylight + max(dot(normal, -sun), 0.0) * moonlight;
-    let view_distance = distance(input.world_position, u.camera.xyz);
-    let depth = max(-input.terrain_height, 0.0);
-    let cavity = smoothstep(0.01, 0.26, depth);
-    let grain_variation = 0.94 + (grain - 0.5) * 0.17;
     let snow_day = vec3<f32>(0.83, 0.89, 0.96);
     let snow_night = vec3<f32>(0.43, 0.54, 0.72);
-    let snow_color = mix(snow_night, snow_day, daylight) * grain_variation;
-    let cold_shadow = vec3<f32>(0.34, 0.47, 0.66);
-    let cavity_color = mix(snow_color, cold_shadow, cavity * 0.30);
-    let ambient = mix(0.105, 0.39, daylight);
-    var lit = cavity_color * (ambient + diffuse * 0.72) * (1.0 - cavity * 0.07);
-    let glitter_uv = p * 42.0;
-    let glitter_cell = floor(glitter_uv);
-    let glitter_local = fract(glitter_uv);
-    let glitter_seed = hash21(glitter_cell);
-    let glitter_offset = vec2<f32>(hash21(glitter_cell + vec2<f32>(13.1, 4.7)), hash21(glitter_cell + vec2<f32>(5.3, 19.2)));
-    let glitter_point = 1.0 - smoothstep(0.012, 0.075, length(glitter_local - glitter_offset));
-    let glitter_density = smoothstep(0.91, 0.994, glitter_seed);
-    let crystal_random = vec3<f32>(hash21(glitter_cell + vec2<f32>(17.0, 2.0)) - 0.5, hash21(glitter_cell + vec2<f32>(3.0, 29.0)) - 0.5, hash21(glitter_cell + vec2<f32>(37.0, 11.0)) - 0.5);
-    let crystal_normal = normalize(normal + crystal_random * 0.28);
-    let crystal_reflection = reflect(-sun, crystal_normal);
-    let angular_glint = pow(max(dot(crystal_reflection, view_direction), 0.0), 54.0);
-    let sparkle_flicker = 0.72 + 0.28 * sin(u.params.z * 4.6 + glitter_seed * 117.0);
-    let glint = glitter_point * glitter_density * angular_glint * daylight * sparkle_flicker;
-    lit += vec3<f32>(0.92, 0.97, 1.0) * glint * 6.8;
+    let snow_color = mix(snow_night, snow_day, daylight) * texture_tint;
+    let ambient = mix(0.20, 0.39, daylight);
+    var lit = snow_color * (ambient + diffuse * 0.72);
+    let half_vector = normalize(sun + view_direction);
+    let snow_sheen = pow(max(dot(normal, half_vector), 0.0), 54.0) * daylight * 0.085;
+    lit += vec3<f32>(0.88, 0.94, 1.0) * snow_sheen;
+    let view_distance = distance(input.world_position, u.camera.xyz);
     if (u.params.y > 0.5) {
         let to_pixel = normalize(input.world_position - u.camera.xyz);
         let cone = dot(to_pixel, normalize(u.forward.xyz));
