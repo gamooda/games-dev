@@ -16,7 +16,6 @@ struct VertexOutput {
     @location(0) world_position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) terrain_height: f32,
-    @location(3) edge_slope: f32,
 }
 fn ring_index(x: i32, y: i32) -> u32 {
     let px = (u32(clamp(x, 0, 1023)) + u32(u.world.z)) % 1024u;
@@ -43,14 +42,28 @@ fn value_noise(p: vec2<f32>) -> f32 {
 }
 fn terrain_base(p: vec2<f32>) -> f32 {
     let seed_offset = vec2<f32>(u.params.w, u.params.w * 0.731 + 17.0);
-    let broad = value_noise(p * 0.075 + seed_offset);
+    let warp_x = value_noise(p * 0.018 + seed_offset * 0.37 + vec2<f32>(7.3, 2.1));
+    let warp_z = value_noise(p * 0.018 + seed_offset * 0.41 + vec2<f32>(23.8, 17.4));
+    let warped = p + vec2<f32>((warp_x - 0.5) * 22.0, (warp_z - 0.5) * 22.0);
+    let continent = value_noise(warped * 0.012 + seed_offset * 0.8 + vec2<f32>(13.7, 4.2));
     let rotated = vec2<f32>(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8);
-    let middle = value_noise(rotated * 0.19 + vec2<f32>(13.7, 4.2) + seed_offset * 2.0);
+    let regional = value_noise(rotated * 0.038 + vec2<f32>(5.1, 17.3) + seed_offset * 1.4);
+    let ridge_field = value_noise(rotated * 0.025 + vec2<f32>(29.4, 11.8) + seed_offset * 1.9);
+    let ridge = 1.0 - abs(ridge_field * 2.0 - 1.0);
+    let mountain_mask = smoothstep(0.46, 0.70, continent);
+    let basin_field = value_noise(warped * 0.028 + vec2<f32>(19.2, 31.6) + seed_offset * 2.3);
+    let basin_mask = smoothstep(0.62, 0.84, basin_field);
     let fine_rotated = vec2<f32>(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36);
-    let fine = value_noise(fine_rotated * 0.38 + vec2<f32>(5.1, 17.3) + seed_offset * 3.0);
+    let fine = value_noise(fine_rotated * 0.22 + vec2<f32>(5.1, 17.3) + seed_offset * 2.8);
     let detail_rotated = vec2<f32>(p.x * 0.6 + p.y * 0.8, -p.x * 0.8 + p.y * 0.6);
-    let detail = value_noise(detail_rotated * 0.76 + vec2<f32>(29.4, 11.8) + seed_offset * 4.0);
-    return (broad - 0.5) * 3.0 + (middle - 0.5) * 0.82 + (fine - 0.5) * 0.2 + (detail - 0.5) * 0.07;
+    let detail = value_noise(detail_rotated * 0.68 + vec2<f32>(29.4, 11.8) + seed_offset * 3.7);
+    return -1.4
+        + (continent - 0.5) * 5.8
+        + (regional - 0.5) * 2.8
+        + (ridge - 0.38) * mountain_mask * 4.2
+        - basin_mask * (1.0 - mountain_mask * 0.55) * 1.35
+        + (fine - 0.5) * 0.30
+        + (detail - 0.5) * 0.10;
 }
 fn deformation_at(p: vec2<f32>) -> f32 {
     let map_uv = (p - (u.world.xy - vec2<f32>(130.0))) / 260.0;
@@ -98,19 +111,18 @@ fn detail_normal(p: vec2<f32>, base: vec3<f32>, grain: f32) -> vec3<f32> {
 fn vs_main(input: VertexInput) -> VertexOutput {
     let world_xz = input.position + u.world.xy;
     let h = deformation_at(world_xz);
-    let step = 220.0 / 639.0;
-    let left = surface_height(world_xz - vec2<f32>(step, 0.0));
-    let right = surface_height(world_xz + vec2<f32>(step, 0.0));
-    let down = surface_height(world_xz - vec2<f32>(0.0, step));
-    let up = surface_height(world_xz + vec2<f32>(0.0, step));
-    let normal = normalize(vec3<f32>(left - right, step * 0.9, down - up));
+    let normal_step = 0.68;
+    let left = surface_height(world_xz - vec2<f32>(normal_step, 0.0));
+    let right = surface_height(world_xz + vec2<f32>(normal_step, 0.0));
+    let down = surface_height(world_xz - vec2<f32>(0.0, normal_step));
+    let up = surface_height(world_xz + vec2<f32>(0.0, normal_step));
+    let normal = normalize(vec3<f32>(left - right, normal_step * 2.0, down - up));
     let world = vec3<f32>(world_xz.x, -1.4 + terrain_base(world_xz) + h, world_xz.y);
     var output: VertexOutput;
     output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
     output.world_position = world;
     output.normal = normal;
     output.terrain_height = h;
-    output.edge_slope = max(abs(left - right), abs(down - up));
     return output;
 }
 @fragment
@@ -127,19 +139,15 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let diffuse = max(dot(normal, sun), 0.0) * daylight + max(dot(normal, -sun), 0.0) * moonlight;
     let view_distance = distance(input.world_position, u.camera.xyz);
     let depth = max(-input.terrain_height, 0.0);
-    let cavity = smoothstep(0.006, 0.22, depth);
-    let lifted_rim = smoothstep(0.008, 0.12, max(input.terrain_height, 0.0));
-    let edge_occlusion = smoothstep(0.018, 0.14, input.edge_slope) * (1.0 - cavity);
-    let ao = clamp(1.0 - cavity * 0.48 - edge_occlusion * 0.18 - lifted_rim * 0.08, 0.32, 1.0);
+    let cavity = smoothstep(0.01, 0.26, depth);
     let grain_variation = 0.94 + (grain - 0.5) * 0.17;
     let snow_day = vec3<f32>(0.83, 0.89, 0.96);
     let snow_night = vec3<f32>(0.43, 0.54, 0.72);
     let snow_color = mix(snow_night, snow_day, daylight) * grain_variation;
     let cold_shadow = vec3<f32>(0.34, 0.47, 0.66);
-    let cavity_color = mix(snow_color, cold_shadow, cavity * 0.62);
-    let subsurface_fill = vec3<f32>(0.42, 0.58, 0.79) * cavity * (0.035 + max(dot(-normal, sun), 0.0) * 0.045);
+    let cavity_color = mix(snow_color, cold_shadow, cavity * 0.30);
     let ambient = mix(0.105, 0.39, daylight);
-    var lit = cavity_color * (ambient + diffuse * 0.72) * ao + subsurface_fill;
+    var lit = cavity_color * (ambient + diffuse * 0.72) * (1.0 - cavity * 0.07);
     let glitter_uv = p * 42.0;
     let glitter_cell = floor(glitter_uv);
     let glitter_local = fract(glitter_uv);

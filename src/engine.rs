@@ -8,14 +8,33 @@ pub fn snow_surface_height(x: f32, z: f32) -> f32 {
 pub fn snow_surface_height_seed(x: f32, z: f32, seed: u32) -> f32 {
     let p = Vec2::new(x, z);
     let offset = terrain_seed_offset(seed);
-    let broad = terrain_value_noise(p * 0.075 + offset);
+    let warp_x = terrain_value_noise(p * 0.018 + offset * 0.37 + Vec2::new(7.3, 2.1));
+    let warp_z = terrain_value_noise(p * 0.018 + offset * 0.41 + Vec2::new(23.8, 17.4));
+    let warped = p + Vec2::new((warp_x - 0.5) * 22.0, (warp_z - 0.5) * 22.0);
+    let continent = terrain_value_noise(warped * 0.012 + offset * 0.8 + Vec2::new(13.7, 4.2));
     let rotated = Vec2::new(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8);
-    let middle = terrain_value_noise(rotated * 0.19 + Vec2::new(13.7, 4.2) + offset * 2.0);
+    let regional = terrain_value_noise(rotated * 0.038 + Vec2::new(5.1, 17.3) + offset * 1.4);
+    let ridge_field = terrain_value_noise(rotated * 0.025 + Vec2::new(29.4, 11.8) + offset * 1.9);
+    let ridge = 1.0 - (ridge_field * 2.0 - 1.0).abs();
+    let mountain_mask = terrain_smoothstep(0.46, 0.70, continent);
+    let basin_field = terrain_value_noise(warped * 0.028 + Vec2::new(19.2, 31.6) + offset * 2.3);
+    let basin_mask = terrain_smoothstep(0.62, 0.84, basin_field);
     let fine_rotated = Vec2::new(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36);
-    let fine = terrain_value_noise(fine_rotated * 0.38 + Vec2::new(5.1, 17.3) + offset * 3.0);
+    let fine = terrain_value_noise(fine_rotated * 0.22 + Vec2::new(5.1, 17.3) + offset * 2.8);
     let detail_rotated = Vec2::new(p.x * 0.6 + p.y * 0.8, -p.x * 0.8 + p.y * 0.6);
-    let detail = terrain_value_noise(detail_rotated * 0.76 + Vec2::new(29.4, 11.8) + offset * 4.0);
-    GROUND_Y + (broad - 0.5) * 3.0 + (middle - 0.5) * 0.82 + (fine - 0.5) * 0.2 + (detail - 0.5) * 0.07
+    let detail = terrain_value_noise(detail_rotated * 0.68 + Vec2::new(29.4, 11.8) + offset * 3.7);
+    GROUND_Y
+        + (continent - 0.5) * 5.8
+        + (regional - 0.5) * 2.8
+        + (ridge - 0.38) * mountain_mask * 4.2
+        - basin_mask * (1.0 - mountain_mask * 0.55) * 1.35
+        + (fine - 0.5) * 0.30
+        + (detail - 0.5) * 0.10
+}
+
+fn terrain_smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
+    let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 pub fn snow_collision_height(x: f32, z: f32) -> f32 {
@@ -23,14 +42,7 @@ pub fn snow_collision_height(x: f32, z: f32) -> f32 {
 }
 
 pub fn snow_collision_height_seed(x: f32, z: f32, seed: u32) -> f32 {
-    let mut height = snow_surface_height_seed(x, z, seed);
-    for index in 0..16 {
-        let angle = index as f32 * std::f32::consts::TAU / 16.0;
-        let direction = Vec2::new(angle.cos(), angle.sin());
-        height = height.max(snow_surface_height_seed(x + direction.x * 0.14, z + direction.y * 0.14, seed));
-        height = height.max(snow_surface_height_seed(x + direction.x * 0.27, z + direction.y * 0.27, seed));
-    }
-    height + 0.035
+    snow_surface_height_seed(x, z, seed) + 0.012
 }
 
 fn terrain_seed_offset(seed: u32) -> Vec2 {
@@ -133,6 +145,43 @@ mod terrain_tests {
         world.update(1.0 / 120.0, &std::collections::HashSet::new());
         assert!(world.player.position.x > 38.0);
         assert!(world.player.position.z < -38.0);
+    }
+
+    #[test]
+    fn collision_tracks_the_rendered_terrain_without_neighbor_height_lifting() {
+        for x in -80..80 {
+            for z in -80..80 {
+                let px = x as f32 * 1.37;
+                let pz = z as f32 * 1.19;
+                let surface = snow_surface_height_seed(px, pz, 45123);
+                let collision = snow_collision_height_seed(px, pz, 45123);
+                assert!((collision - surface - 0.012).abs() < 0.00001);
+            }
+        }
+    }
+
+    #[test]
+    fn terrain_has_large_scale_relief_without_discontinuous_steps() {
+        let mut minimum = f32::MAX;
+        let mut maximum = f32::MIN;
+        let mut steepest = 0.0f32;
+        for x in -90..90 {
+            for z in -90..90 {
+                let px = x as f32 * 1.5;
+                let pz = z as f32 * 1.5;
+                let height = snow_surface_height_seed(px, pz, 77441);
+                let dx = snow_surface_height_seed(px + 0.5, pz, 77441)
+                    - snow_surface_height_seed(px - 0.5, pz, 77441);
+                let dz = snow_surface_height_seed(px, pz + 0.5, 77441)
+                    - snow_surface_height_seed(px, pz - 0.5, 77441);
+                minimum = minimum.min(height);
+                maximum = maximum.max(height);
+                steepest = steepest.max(Vec2::new(dx, dz).length());
+            }
+        }
+        assert!(maximum - minimum > 3.0);
+        assert!(maximum - minimum < 14.0);
+        assert!(steepest.is_finite() && steepest < 1.8);
     }
 
     #[test]
