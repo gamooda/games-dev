@@ -51,19 +51,15 @@ fn terrain_base(p: vec2<f32>) -> f32 {
     let ridge_field = value_noise(rotated * 0.025 + vec2<f32>(29.4, 11.8) + seed_offset * 1.9);
     let ridge = 1.0 - abs(ridge_field * 2.0 - 1.0);
     let mountain_mask = smoothstep(0.46, 0.70, continent);
-    let basin_field = value_noise(warped * 0.028 + vec2<f32>(19.2, 31.6) + seed_offset * 2.3);
-    let basin_mask = smoothstep(0.62, 0.84, basin_field);
+    let lowland_mask = (1.0 - mountain_mask) * (1.0 - smoothstep(0.40, 0.72, regional));
     let fine_rotated = vec2<f32>(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36);
     let fine = value_noise(fine_rotated * 0.22 + vec2<f32>(5.1, 17.3) + seed_offset * 2.8);
-    let detail_rotated = vec2<f32>(p.x * 0.6 + p.y * 0.8, -p.x * 0.8 + p.y * 0.6);
-    let detail = value_noise(detail_rotated * 0.68 + vec2<f32>(29.4, 11.8) + seed_offset * 3.7);
     return 0.0
         + (continent - 0.5) * 5.8
         + (regional - 0.5) * 2.8
         + (ridge - 0.38) * mountain_mask * 4.2
-        - basin_mask * (1.0 - mountain_mask * 0.55) * 1.35
-        + (fine - 0.5) * 0.30
-        + (detail - 0.5) * 0.10;
+        - lowland_mask * 1.35
+        + (fine - 0.5) * 0.30;
 }
 fn deformation_at(p: vec2<f32>) -> f32 {
     let map_uv = (p - (u.world.xy - vec2<f32>(130.0))) / 260.0;
@@ -112,12 +108,11 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     let world_xz = input.position + u.world.xy;
     let h = deformation_at(world_xz);
     let normal_step = 0.68;
-    let left = surface_height(world_xz - vec2<f32>(normal_step, 0.0));
-    let right = surface_height(world_xz + vec2<f32>(normal_step, 0.0));
-    let down = surface_height(world_xz - vec2<f32>(0.0, normal_step));
-    let up = surface_height(world_xz + vec2<f32>(0.0, normal_step));
-    let normal = normalize(vec3<f32>(left - right, normal_step * 2.0, down - up));
-    let world = vec3<f32>(world_xz.x, -1.4 + terrain_base(world_xz) + h, world_xz.y);
+    let center_height = surface_height(world_xz);
+    let right_height = surface_height(world_xz + vec2<f32>(normal_step, 0.0));
+    let up_height = surface_height(world_xz + vec2<f32>(0.0, normal_step));
+    let normal = normalize(vec3<f32>(center_height - right_height, normal_step, center_height - up_height));
+    let world = vec3<f32>(world_xz.x, -1.4 + center_height, world_xz.y);
     var output: VertexOutput;
     output.clip_position = u.view_projection * vec4<f32>(world, 1.0);
     output.world_position = world;

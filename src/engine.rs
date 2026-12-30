@@ -17,19 +17,15 @@ pub fn snow_surface_height_seed(x: f32, z: f32, seed: u32) -> f32 {
     let ridge_field = terrain_value_noise(rotated * 0.025 + Vec2::new(29.4, 11.8) + offset * 1.9);
     let ridge = 1.0 - (ridge_field * 2.0 - 1.0).abs();
     let mountain_mask = terrain_smoothstep(0.46, 0.70, continent);
-    let basin_field = terrain_value_noise(warped * 0.028 + Vec2::new(19.2, 31.6) + offset * 2.3);
-    let basin_mask = terrain_smoothstep(0.62, 0.84, basin_field);
+    let lowland_mask = (1.0 - mountain_mask) * (1.0 - terrain_smoothstep(0.40, 0.72, regional));
     let fine_rotated = Vec2::new(p.x * 0.36 + p.y * 0.93, -p.x * 0.93 + p.y * 0.36);
     let fine = terrain_value_noise(fine_rotated * 0.22 + Vec2::new(5.1, 17.3) + offset * 2.8);
-    let detail_rotated = Vec2::new(p.x * 0.6 + p.y * 0.8, -p.x * 0.8 + p.y * 0.6);
-    let detail = terrain_value_noise(detail_rotated * 0.68 + Vec2::new(29.4, 11.8) + offset * 3.7);
     GROUND_Y
         + (continent - 0.5) * 5.8
         + (regional - 0.5) * 2.8
         + (ridge - 0.38) * mountain_mask * 4.2
-        - basin_mask * (1.0 - mountain_mask * 0.55) * 1.35
+        - lowland_mask * 1.35
         + (fine - 0.5) * 0.30
-        + (detail - 0.5) * 0.10
 }
 
 fn terrain_smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
