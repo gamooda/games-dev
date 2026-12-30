@@ -597,26 +597,26 @@ impl Renderer {
         };
         self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 
-        let current_footprints = world.footprints().collect::<Vec<_>>();
-        let new_footprints = newly_added_footprints(&self.snow_state.last_footprints, &current_footprints);
-        let mut stamps = [StampGpu::zeroed(); STAMP_COUNT];
-        let mut stamp_count = 0usize;
-        for footprint in new_footprints.iter().copied().take(STAMP_COUNT / 2) {
-            stamps[stamp_count] = to_gpu_stamp(footprint);
-            stamp_count += 1;
-        }
-        self.snow_state.last_footprints = current_footprints;
-        self.snow_state.collect_snowfall_impacts(time, camera.x, camera.z, world.terrain_seed);
-        while stamp_count < STAMP_COUNT {
-            let Some(stamp) = self.snow_state.impact_queue.pop_front() else {
-                break;
-            };
-            stamps[stamp_count] = stamp;
-            stamp_count += 1;
-        }
-        let dispatch_snow = shift != [0, 0] || stamp_count > 0 || self.snow_compute_frame % 4 == 0;
+        let dispatch_snow = shift != [0, 0] || self.snow_compute_frame % 4 == 0;
         self.snow_compute_frame = self.snow_compute_frame.wrapping_add(1);
         if dispatch_snow {
+            let current_footprints = world.footprints().collect::<Vec<_>>();
+            let new_footprints = newly_added_footprints(&self.snow_state.last_footprints, &current_footprints);
+            let mut stamps = [StampGpu::zeroed(); STAMP_COUNT];
+            let mut stamp_count = 0usize;
+            for footprint in new_footprints.iter().copied().take(STAMP_COUNT / 2) {
+                stamps[stamp_count] = to_gpu_stamp(footprint);
+                stamp_count += 1;
+            }
+            self.snow_state.last_footprints = current_footprints;
+            self.snow_state.collect_snowfall_impacts(time, camera.x, camera.z, world.terrain_seed);
+            while stamp_count < STAMP_COUNT {
+                let Some(stamp) = self.snow_state.impact_queue.pop_front() else {
+                    break;
+                };
+                stamps[stamp_count] = stamp;
+                stamp_count += 1;
+            }
             self.queue.write_buffer(&self.snow_gpu.stamp_buffer, 0, bytemuck::cast_slice(&stamps));
             let elapsed_frames = self.last_snow_compute.elapsed().as_secs_f32() * 60.0;
             let compute_uniform = ComputeUniform {
